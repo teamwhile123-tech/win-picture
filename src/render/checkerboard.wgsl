@@ -1,21 +1,48 @@
-// WinPic image canvas shader.
+// WinPic image canvas shader (M5b: Tile Pyramid aware).
 //
-// The image is drawn as a single fullscreen triangle. For each physical pixel
-// we reconstruct the image coordinate from the Camera2D uniformly, discard
-// fragments outside the image, and sample the texture:
+// The image is drawn as a fullscreen triangle. For each physical pixel we
+// reconstruct the image coordinate from the Camera2D uniform, discard
+// fragments outside the image, then sample the bound texture:
 //   * zoom == 1.0  -> textureLoad on the exact pixel (1 image px == 1 physical px)
 //   * zoom >= 2.0  -> nearest-neighbour magnification (crisp pixels)
 //   * otherwise    -> trilinear mipmapped minification / bilinear magnification
 //
+// The bound texture is either the whole image (normal path, `tile_origin = 0`,
+// `tile_size = source_size`) or one tile / the downscaled base level of an
+// oversized image. `tile_origin`/`tile_size` are in source pixels; fragments
+// outside the tile are discarded, so tiles of one image can be drawn with the
+// same fullscreen pipeline and only the tiles intersecting the viewport need
+// to be drawn. `texel_scale` is texture texels per source pixel (1 for the
+// single texture and for full-resolution tiles, < 1 for the base level).
+//
 // A procedural checkerboard is composited behind transparent pixels. Cell size
 // is expressed in physical screen pixels, so it never scales with the camera.
+//
+// M3: the uniform carries a display transform (rotation by quarter turns plus
+// optional horizontal mirror). The fragment shader converts the display-space
+// position into source texels, so R/L/H/V never copy or re-upload pixels.
 
 struct ImageUniforms {
     center: vec2<f32>,
     zoom: f32,
     checker_size: f32,
-    image_size: vec2<f32>,
+    display_size: vec2<f32>,
     viewport_size: vec2<f32>,
+    // x = clockwise quarter turns (0..3), y = horizontal mirror (0 or 1).
+    // Canonical form: display = flip_h(rot_cw^rotation(source)).
+    transform: vec4<f32>,
+    // Source image size in pixels (untransformed).
+    source_size: vec2<f32>,
+    // Region of the source image covered by the bound texture.
+    tile_origin: vec2<f32>,
+    tile_size: vec2<f32>,
+    // Size of the bound texture in texels.
+    tile_texels: vec2<f32>,
+    // Texture texels per source pixel (1.0 for full-resolution tiles).
+    texel_scale: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
 };
 
 @group(0) @binding(0) var image_texture: texture_2d<f32>;
@@ -47,28 +74,66 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let frag_px = in.uv * uniforms.viewport_size;
     let screen_center = uniforms.viewport_size * 0.5;
-    let image_pos = (frag_px - screen_center) / uniforms.zoom + uniforms.center;
+    let display_pos = (frag_px - screen_center) / uniforms.zoom + uniforms.center;
 
-    if (image_pos.x < 0.0 || image_pos.y < 0.0
-        || image_pos.x >= uniforms.image_size.x || image_pos.y >= uniforms.image_size.y) {
+    if (display_pos.x < 0.0 || display_pos.y < 0.0
+        || display_pos.x >= uniforms.display_size.x || display_pos.y >= uniforms.display_size.y) {
         discard;
     }
 
-    let uv = image_pos / uniforms.image_size;
+    // Display-space normalized position.
+    let d = display_pos / uniforms.display_size;
+    let vd = d.y;
+    var ud = d.x;
+    // Undo the horizontal mirror first (it was applied last).
+    if (uniforms.transform.y > 0.5) {
+        ud = 1.0 - ud;
+    }
+    // Undo the clockwise rotation to get source-normalized coordinates.
+    let rot = i32(uniforms.transform.x + 0.5) & 3;
+    var us: f32;
+    var vs: f32;
+    if (rot == 0) {
+        us = ud;
+        vs = vd;
+    } else if (rot == 1) {
+        us = vd;
+        vs = 1.0 - ud;
+    } else if (rot == 2) {
+        us = 1.0 - ud;
+        vs = 1.0 - vd;
+    } else {
+        us = 1.0 - vd;
+        vs = ud;
+    }
+    // Source pixel coordinate (top-left origin).
+    let source_px = vec2<f32>(us, vs) * uniforms.source_size;
+    // Only the part of the image covered by the bound texture is drawn.
+    let local = source_px - uniforms.tile_origin;
+    if (local.x < 0.0 || local.y < 0.0
+        || local.x >= uniforms.tile_size.x || local.y >= uniforms.tile_size.y) {
+        discard;
+    }
+    let local_uv = local / uniforms.tile_size;
     var sampled: vec4<f32>;
 
     if (abs(uniforms.zoom - 1.0) < 0.0001) {
         // Exact 1:1 view: pick the texel under the physical pixel instead of
         // filtering, so 100% never blurs regardless of fractional pan offsets.
-        let pixel = vec2<i32>(floor(image_pos));
-        sampled = textureLoad(image_texture, pixel, 0);
+        let texel = vec2<i32>(floor(local * uniforms.texel_scale));
+        let max_texel = vec2<i32>(
+            max(i32(uniforms.tile_texels.x) - 1, 0),
+            max(i32(uniforms.tile_texels.y) - 1, 0),
+        );
+        sampled = textureLoad(image_texture, clamp(texel, vec2<i32>(0, 0), max_texel), 0);
     } else if (uniforms.zoom >= 2.0) {
         // Enlarged view: nearest-neighbour keeps hard pixel edges.
-        sampled = textureSampleLevel(image_texture, nearest_sampler, uv, 0.0);
+        sampled = textureSampleLevel(image_texture, nearest_sampler, local_uv, 0.0);
     } else {
         // Normal view: hardware trilinear filtering across the mip chain.
-        let lod = max(0.0, -log2(max(uniforms.zoom, 0.000001)));
-        sampled = textureSampleLevel(image_texture, linear_sampler, uv, lod);
+        // `zoom * texel_scale` is screen pixels per texture texel.
+        let lod = max(0.0, -log2(max(uniforms.zoom * uniforms.texel_scale, 0.000001)));
+        sampled = textureSampleLevel(image_texture, linear_sampler, local_uv, lod);
     }
 
     // Checkerboard in fixed physical pixels.
@@ -79,7 +144,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let checker = select(checker_dark, checker_light, parity == 1);
 
     // Pixels are stored in sRGB-encoded RGBA8 and the surface is non-sRGB, so
-    // no gamma conversion is needed here.
-    let rgb = mix(checker, sampled.rgb, sampled.a);
+    // no gamma conversion is needed here. The texture holds premultiplied
+    // alpha (M4) so mip levels do not bleed black from transparent texels:
+    // composite as `rgb + checker * (1 - a)`.
+    let rgb = sampled.rgb + checker * (1.0 - sampled.a);
     return vec4<f32>(rgb, 1.0);
 }

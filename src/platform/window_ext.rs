@@ -4,9 +4,16 @@ use winit::window::Window;
 /// Query Windows registry for whether apps should use dark theme.
 #[cfg(target_os = "windows")]
 pub fn is_system_dark_mode() -> bool {
-    use windows::Win32::System::Registry::{
-        HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW,
-    };
+    // Explicit override for verification and for users who want a fixed
+    // theme regardless of the Windows setting.
+    if let Ok(value) = std::env::var("WINPIC_THEME") {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "light" => return false,
+            "dark" => return true,
+            _ => {}
+        }
+    }
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows::core::w;
 
     let mut value: u32 = 0;
@@ -23,11 +30,7 @@ pub fn is_system_dark_mode() -> bool {
             Some(&mut size),
         )
     };
-    if status.is_ok() {
-        value == 0
-    } else {
-        true
-    }
+    if status.is_ok() { value == 0 } else { true }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -40,8 +43,8 @@ pub fn is_system_dark_mode() -> bool {
 pub fn configure_native_window(window: &Window, dark_mode: bool) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{
-        DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWM_SYSTEMBACKDROP_TYPE,
-        DWMSBT_MAINWINDOW, DwmSetWindowAttribute,
+        DWM_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
     };
 
     let Ok(handle) = window.window_handle() else {
