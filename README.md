@@ -165,7 +165,7 @@ cargo build --release --offline
 - `src/app/`：`mod.rs`（状态、类型、`ApplicationHandler`、窗口/输入/渲染、`wallpaper_start_slot`、`draw_placeholder_ui` 组装 `PlaceholderState`）、`directory.rs`（16 个方法：打开目标/文件/目录、扫描与重扫、导航、播放、资源应用、缩略图事件）、`actions.rs`（17 个方法：剪贴板、删除、壁纸、定位、置顶、信息/胶片条开关、右键菜单、文件关联、打开配置）、`overlays.rs`（13 个方法 + 纯函数 `evict_thumb_indices`：HUD/胶片条/信息面板组装、缩略图纹理同步与上限、EXIF/直方图请求）；各子模块 `use super::*`，方法为 `pub(super)`。
 - `src/render/image_pipeline.rs` + `checkerboard.wgsl`：`GpuImage` 由单纹理改为 `tiles: Vec<GpuTile>`；`TILE_SIZE = 2048`；`tile_grid` / `tile_rects` 划分、`tile_pixels` 裁剪并仅对透明图预乘、`tile_intersects_viewport` 视口剔除（四角经视图变换映射后与视口求交）；uniform 扩展为 96 字节（`source_size / tile_origin / tile_size / tile_texels / texel_scale`）；`update` 逐 tile 重传动画帧；`ImageUploadError` 移除 `TextureTooLarge`。9 项测试（含 `tile_grid`、小设备上限、像素裁剪、旋转后的视口包围盒）。
 - `src/camera.rs`：`fit_zoom()` 钳制到 `[min_zoom(), MAX_ZOOM]`；`min_zoom()` = `min(MIN_ZOOM, fit)`（fit 不可计算时回退 1%）；`zoom_at` / 动画目标 / 不变量断言使用动态下界；38 项测试（含 1,000,000 px 超长图 Fit 与普通图仍为 1%）。
-- `src/color.rs`：`IccOutcome`、`looks_like_srgb`（解析 `desc` 标签的 ASCII / `mluc` UTF-16 描述，sRGB 配置直接跳过转换）、`convert_to_srgb`、`manage_image`（单帧，消费 profile）、`manage_frames`（动图，复用同一 transform）、进程级开关 `set_enabled`；4 项测试 + `tests/fixtures/color/`（`display_p3.icc`、`srgb.icc`、P3/sRGB 的 PNG/JPEG/RGBA 夹具）。
+- `src/color.rs`：`IccOutcome`、`looks_like_srgb`（解析 `desc` 标签的 ASCII / `mluc` UTF-16 描述，sRGB 配置直接跳过转换）、`convert_to_srgb`、`manage_image`（单帧，消费 profile）、`manage_frames`（动图，复用同一 transform）、进程级开关 `set_enabled`；5 项测试 + `tests/fixtures/color/`（`display_p3.icc`、`srgb.icc`、P3/sRGB 的 PNG/JPEG/RGBA 夹具）。
 - `src/decoder/`：`DecodedImage.icc_profile`（解码时从 PNG/JPEG/WebP/GIF 读取，转换后清空）；`decode_bytes` / `decode_gif_asset` / `decode_webp_asset` 接入 `color::manage_image(s)`；`vector.rs`（`looks_like_svg`、`raster_size`、`decode_svg_bytes`、`demultiply_premultiplied_rgba`，6 项测试）；`decode_file` / `decode_asset_file` / `decode_bytes` / `decode_asset_bytes` 识别 SVG。
 - `src/config.rs`：新增 `color_management`（默认 `true`），模板与严格解析往返覆盖该键；35 项测试。
 - `src/fs/scanner.rs`：`SUPPORTED_EXTENSIONS` 追加 `svg`；`src/platform/assoc.rs` / `shell.rs`：关联与打开对话框过滤器追加 `.svg`；`src/i18n.rs`：占位页支持格式文案追加 SVG。
@@ -186,7 +186,7 @@ cargo build --release --offline
 - `src/config.rs`：`Config`（language/theme/single_instance/wheel）、宽松/严格 TOML 解析、环境变量与系统回退、模板序列化与保存；35 项测试。
 - `src/platform/single_instance.rs`：命名互斥体 `try_acquire`、命名管道 `forward_open` / `spawn_listener`；6 项测试 + 跨进程实机验证。
 - `src/platform/assoc.rs`：纯函数 `registry_plan` / `unregister_plan`、`register` / `unregister` / `register_and_open_settings`（只写 HKCU，不写 COM Handler）；11 项测试。
-- `src/platform/shell.rs`：`IFileOperation` 回收站删除（含共享冲突探测分类）、`CF_DIBV5`/`CF_DIB`/`CF_HDROP` 剪贴板、`IFileOpenDialog`、`TrackPopupMenu` 菜单、`SHOpenFolderAndSelectItems` 定位、`IDesktopWallpaper` + `SystemParametersInfoW` 壁纸、`ShellExecuteW`；9 项测试。
+- `src/platform/shell.rs`：`IFileOperation` 回收站删除（含共享冲突探测分类）、`CF_DIBV5`/`CF_DIB`/`CF_HDROP` 剪贴板、`IFileOpenDialog`、`TrackPopupMenu` 菜单、`SHOpenFolderAndSelectItems` 定位、`IDesktopWallpaper` + `SystemParametersInfoW` 壁纸、`ShellExecuteW`；10 项测试。
 - `src/ops.rs`：把视图变换烘焙为像素的 `transform_image`、壁纸原图直传判定 `can_use_original_as_wallpaper`；6 项测试。
 - `src/ui/toast.rs`：`ToastQueue`（最多 3 条、2.4 s + 220 ms 淡出、`next_deadline` 驱动重绘）；6 项测试。
 - `src/ui/info.rs`：`InfoPanel`（右上角、不抢焦点、不拦截输入、窄窗自适应）；5 项测试。
@@ -244,7 +244,7 @@ M2 实测（release，同一台机器）：
 
 ## 验证
 
-- `cargo test --offline`：356 项单元测试全部通过（decoder 69（tests 63 + vector 6）、cache 47（lru 14 + pool 33）、fs 34（natural 7 + scanner 8 + watcher 19）、camera 38、session 16、render 9、exif 8、histogram 5、color 5、thumbs 16、memory 5、ui 32（hud 13 + toast 6 + info 5 + filmstrip 5 + placeholder 3）、config 35、ops 6、platform 27（assoc 11 + shell 10 + single_instance 6）、app 4（wallpaper 1 + overlays 3））。覆盖五格式 + SVG 解码、EXIF 1–8 方向、GIF/WebP 全帧与循环语义、动画帧/字节上限、源文件读取上限、按内存自适应的解码/缓存预算、JPEG reduced-IDCT 缩略图（方向/ICC/回退）、LRU 与解码池、自然排序、去抖监听、目录重扫、播放时钟、相机与动态最小缩放、分块划分与视口剔除、ICC P3→sRGB 转换（与 Pillow/lcms 对照）、缩略图纹理淘汰、壁纸槽位、HUD 状态机等。
+- `cargo test --offline`：363 项单元测试全部通过（decoder 70（tests 64 + vector 6）、cache 47（lru 14 + pool 33）、fs 34（natural 7 + scanner 8 + watcher 19）、camera 38、session 17、render 13、exif 8、histogram 5、color 5、thumbs 16、memory 5、ui 32（hud 13 + toast 6 + info 5 + filmstrip 5 + placeholder 3）、config 35、ops 6、platform 27（assoc 11 + shell 10 + single_instance 6）、app 5（wallpaper 1 + overlays 4））。覆盖五格式 + SVG 解码、EXIF 1–8 方向、GIF/WebP 全帧与循环语义、动画帧/字节上限、源文件读取上限、按内存自适应的解码/缓存预算、JPEG reduced-IDCT 缩略图（方向/ICC/回退）、LRU 与解码池、自然排序、去抖监听、目录重扫、播放时钟、相机与动态最小缩放、分块划分与视口剔除、ICC P3→sRGB 转换（与 Pillow/lcms 对照）、缩略图纹理淘汰、壁纸槽位、HUD 状态机等。
 - `cargo clippy --offline --all-targets -- -D warnings`：通过，无警告。
 - `cargo fmt --all -- --check`：通过。
 - M2 实机验证（release，`WINPIC_TRACE`）：命令行打开文件夹与单文件、自然排序（实测标题序列：`anim_2play.webp, anim_3f.gif, img1, img2, IMG3, img4_broken, img5, img10, img11, img20, still`，`img2` 在 `img10` 前、大小写不敏感）、左右键/`Home`/`End`/侧键、坏图跳过与错误页、空目录页、全坏目录、`Space`/`.`/`,`、有限循环停止、目录增删实时刷新（当前文件保持、标题索引更新）、最小化暂停与恢复、M1 滚轮/拖拽/双击/`0`/`1` 回归。
@@ -308,25 +308,25 @@ M5b 占位页（右键/侧键可透传）与窄窗英文浅色：
 - 解码层限制：单边 ≤ 32768 px、单缓冲区解码内存预算按物理内存取 512 MiB–2 GiB（M5c；低于下限的小内存机器仍可能拒绝约 517 MiB 的大图）、动画 600 帧/256 MiB、源文件 512 MiB。GPU 侧 M5b 起按 2048×2048 分块，不再受单张纹理上限限制；单张分块图会占用多张纹理（例如 32768×1500 为 16 块），每块独立 mip 链。
 - ICC 色彩管理（M5b）：仅对 RGB 配置转换到 sRGB（不处理 CMYK/Gray 配置，遇到则保持原像素）；仅在解码时读取配置，不支持按显示器配置做 Display P3 输出；`color_management = false` 可关闭。
 - **M4 已知限制**：右键菜单是 `TrackPopupMenu` 阻塞模态，菜单打开期间事件循环暂停（关闭后恢复，不丢状态）；壁纸临时 PNG 交替写到 `%TEMP%\WinPic\wallpaper-0.png` / `wallpaper-1.png` 并留在磁盘（Windows 记住该路径）；文件关联仅写 HKCU、需要用户在系统“默认应用”页确认，不注册缩略图/预览 Handler；单实例默认关闭，互斥体/管道仅限当前登录会话（`Local\`）；剪贴板复制按当前帧在 UI 线程烘焙（大图会有一次短暂同步拷贝），`Ctrl+C` 不包含缩放/平移；Toast 不接收点击，信息面板不提供编辑；`Delete` 无确认框，但始终进回收站。
-- **M5b 已知限制**：Tile Pyramid 仅在加载时按 2048×2048 切块并各自生成 mip 链，未实现按倍率重建的低分辨率金字塔层；分块间边界按各自 mip 采样（Fit 下接缝在极端缩放下可能有细微差异）。SVG 在解码时按固定分辨率光栅化（最长边 1024–8192 px），深度放大不会按倍率重新光栅化，放大到 200% 以上会看到像素放大；SVG 文本依赖系统字体，`<image href>` 外部资源仅在按文件路径打开时解析；不支持 SVGZ 文件扩展名（仅扫描 `.svg`）。AVIF / JPEG XL / RAW / HEIC 未支持。胶片条缩略图对 SVG 同样按首帧光栅化后的图像缩放。
+- **M5b 已知限制**：Tile Pyramid 按 2048×2048 切块并各自生成 mip 链（块间已带 1 px apron 重叠边框参与过滤/mip，极端缩放下的接缝问题已消除），但未实现按倍率重建的低分辨率金字塔层；分块图首帧先呈现降采样预览、其余 tile 在后续帧逐块补传。SVG 在解码时按固定分辨率光栅化（最长边 1024–8192 px），深度放大不会按倍率重新光栅化，放大到 200% 以上会看到像素放大；SVG 文本依赖系统字体，`<image href>` 外部资源仅在按文件路径打开时解析；不支持 SVGZ 文件扩展名（仅扫描 `.svg`）。AVIF / JPEG XL / RAW / HEIC 未支持。胶片条缩略图对 SVG 同样按首帧光栅化后的图像缩放。
 - **M5a 已知限制**：胶片条缩略图仅解码首帧（GIF/动态 WebP 的缩略图不随播放更新）；缩略图缓存按 RGBA 字节计 64 MiB，目录极大时旧缩略图会被逐出并按需重新解码；EXIF 仅覆盖 `kamadak-exif` 能从容器读取的格式（GIF/BMP 通常无 EXIF），且只读取一组常用标签；直方图仅在信息面板打开时计算，动画播放期间不逐帧重算（暂停/逐帧后更新）；胶片条卡片与信息面板在极窄/极矮窗口下由 `Area` 自动约束，可能与 Toast 短暂重叠（Toast 显示在胶片条上方）；胶片条不拦截键盘焦点，不提供拖拽排序；原 `src/app.rs` 已在 M5b 拆分为 `src/app/` 子模块。
-- 首帧性能受 wgpu 初始化限制，见上文“性能结论”；M4 已用预乘 Alpha 修正半透明边缘，mipmap 暗边与惰性字体/egui 初始化仍留待性能专项。
-- 没有缩略图/预读之外的整目录缓存；预读仅覆盖当前索引 ±2。
+- 首帧性能受 wgpu 初始化限制，见上文“性能结论”；M4 已用预乘 Alpha 修正半透明边缘与 mipmap 暗边，egui 渲染器已改为首图呈现之后惰性创建（字体定义仍在启动时加载）。
+- 没有缩略图/预读之外的整目录缓存；预读按当前图 RGBA 等效尺寸与上次翻图方向自适应（≤64 MiB：±半径，默认 2；64–256 MiB：±1；>256 MiB：仅同方向 1 张），半径与缓存上限可用 `config.toml` 的 `prefetch_radius` / `cache_limit_mb` 覆盖。
 
 ## 代码审查入口
 
 - `src/memory.rs`（M5c）：物理内存查询（`GlobalMemoryStatusEx`）、`decode_budget_for` / `cache_capacity_for` / `decode_workers_for` 纯策略、进程级一次性缓存与 5 项测试。
-- `src/decoder/`：零占用读取、格式嗅探、EXIF、GIF/WebP 动图、按内存自适应的解码预算、JPEG reduced-IDCT 缩略图解码（`decode_thumbnail_file` / `jpeg_thumbnail_scale`）与 69 项测试（`src/decoder/tests.rs` 与 `tests/fixtures/decoder/`；M2 夹具可由 `generate_fixtures.py` 复现）。
+- `src/decoder/`：零占用读取、格式嗅探、EXIF、GIF/WebP 动图、按内存自适应的解码预算、JPEG reduced-IDCT 缩略图解码（`decode_thumbnail_file` / `jpeg_thumbnail_scale`）与 70 项测试（`src/decoder/tests.rs` 与 `tests/fixtures/decoder/`；M2 夹具可由 `generate_fixtures.py` 复现）。
 - `src/fs/`：目录扫描、自然排序、监听与 34 项测试。
 - `src/cache/`：字节 LRU、解码池、预读窗口与 47 项测试。
-- `src/session.rs`：目录重扫协调、播放时钟与 16 项测试。
-- `src/camera.rs`：Camera2D 数学、边界钳制、动画、`ViewTransform` 旋转/翻转与 37 项测试。
+- `src/session.rs`：目录重扫协调、播放时钟、大小/方向自适应预读范围与 17 项测试。
+- `src/camera.rs`：Camera2D 数学、边界钳制、动画、`ViewTransform` 旋转/翻转与 38 项测试。
 - `src/ui/hud.rs`：HUD 淡入/淡出状态机、悬停保持、顶部信息与底部按钮绘制；13 项测试（含顶栏降级 4 项）。
 - `src/ui/toast.rs` / `src/ui/info.rs`：Toast 队列与信息面板；6 + 5 项测试。
 - `src/config.rs`：TOML 配置、优先级与模板；35 项测试。
 - `src/ops.rs`：视图变换烘焙与原图壁纸判定；6 项测试。
 - `src/platform/`：`shell.rs`（Win32 Shell 交互，9 项测试）、`assoc.rs`（HKCU 文件关联，11 项测试）、`single_instance.rs`（单实例，6 项测试）、`window_ext.rs`（系统主题/语言）。
-- `src/app.rs`：首图抢跑、`AppEvent`/GenerationId、输入映射、占位/错误 UI、M4 动作分发（剪贴板/删除/壁纸/定位/置顶/信息/关联/配置）、右键菜单与 Toast/信息面板集成；M5a 新增胶片条/缩略图/EXIF/直方图集成。
+- `src/app/`：`mod.rs` 为应用状态、`AppEvent`/GenerationId、事件循环、输入映射与渲染帧组装（含首图抢跑、egui 懒首帧、边缘导航点击门控）；`directory.rs` 为目录打开/扫描/重扫、导航、预读窗口（含快速连按合并）与资源应用；`actions.rs` 为 Shell 动作分发（剪贴板/删除/壁纸/定位/置顶/信息/关联/配置）与右键菜单；`overlays.rs` 为 HUD、左右边缘悬停导航、胶片条/缩略图同步、信息面板/Toast 组装与 EXIF/直方图请求。
 - `src/thumbs.rs` / `src/exif.rs` / `src/histogram.rs` / `src/ui/filmstrip.rs`：缩略图后台服务、EXIF 摘要、直方图、胶片条 UI 与各自测试。
 - `src/render/image_pipeline.rs` + `checkerboard.wgsl` + `mipmap.wgsl`：纹理上传、mip 链、采样与棋盘格、视图变换采样。
 - `src/render/context.rs`：wgpu 初始化、同一 render pass 内图片 + egui、egui 纹理 delta 清理。

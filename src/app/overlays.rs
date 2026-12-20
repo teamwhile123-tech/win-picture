@@ -3,6 +3,34 @@
 
 use super::*;
 
+/// Horizontal inset of the edge-navigation buttons from the window edges
+/// (logical points).
+const EDGE_NAV_MARGIN: f32 = 10.0;
+/// Edge-navigation button size (logical points): a tall pill at mid-height
+/// on each side of the canvas.
+const EDGE_NAV_WIDTH: f32 = 52.0;
+const EDGE_NAV_HEIGHT: f32 = 168.0;
+/// How far beyond the button rect the pointer may be for the button to
+/// appear (the button itself is only hit-tested at its own rect).
+const EDGE_NAV_HOVER_INFLATE: f32 = 16.0;
+
+/// `(left, right)` edge-navigation button rects for a screen rect, in
+/// logical points: vertically centred pills inset from both edges. On very
+/// narrow windows the two rects can overlap; callers check left first.
+fn edge_nav_zones(screen: egui::Rect) -> (egui::Rect, egui::Rect) {
+    let height = EDGE_NAV_HEIGHT.min(screen.height());
+    let top = screen.min.y + ((screen.height() - height) / 2.0).max(0.0);
+    let left = egui::Rect::from_min_size(
+        egui::pos2(screen.min.x + EDGE_NAV_MARGIN, top),
+        egui::vec2(EDGE_NAV_WIDTH, height),
+    );
+    let right = egui::Rect::from_min_size(
+        egui::pos2(screen.max.x - EDGE_NAV_MARGIN - EDGE_NAV_WIDTH, top),
+        egui::vec2(EDGE_NAV_WIDTH, height),
+    );
+    (left, right)
+}
+
 impl WinPicApp {
     /// True when the pointer lies over the filmstrip card drawn last frame.
     /// Uses the last cursor event (physical pixels) and the card rectangle in
@@ -16,6 +44,140 @@ impl WinPicApp {
         let scale = window.scale_factor();
         let pos = egui::pos2((x / scale) as f32, (y / scale) as f32);
         rect.contains(pos)
+    }
+
+    /// Screen rect in logical points (window size / scale factor), if a
+    /// window exists yet.
+    fn edge_nav_screen(&self) -> Option<egui::Rect> {
+        let window = self.window.as_ref()?;
+        let size = window.inner_size();
+        let scale = window.scale_factor() as f32;
+        if scale <= 0.0 {
+            return None;
+        }
+        Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(size.width as f32 / scale, size.height as f32 / scale),
+        ))
+    }
+
+    /// `(can_previous, can_next)` for the edge-navigation buttons: only
+    /// while an image is on the canvas (info panel closed, so its card does
+    /// not sit under the right button).
+    fn edge_nav_can_navigate(&self) -> (bool, bool) {
+        if self.camera.is_none() || self.info_panel.is_visible() {
+            return (false, false);
+        }
+        match self.directory.as_ref() {
+            Some(listing) if !listing.is_empty() => {
+                (self.index > 0, self.index + 1 < listing.len())
+            }
+            _ => (false, false),
+        }
+    }
+
+    /// Navigation direction (`-1`/`+1`) when the live cursor (logical
+    /// points) is inside a clickable edge-navigation button.
+    fn edge_nav_direction_at(&self, pos: egui::Pos2) -> Option<i32> {
+        let screen = self.edge_nav_screen()?;
+        let (can_prev, can_next) = self.edge_nav_can_navigate();
+        let (left, right) = edge_nav_zones(screen);
+        if can_prev && left.contains(pos) {
+            Some(-1)
+        } else if can_next && right.contains(pos) {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    /// True when the button(s) should be visible for pointer position `pos`
+    /// (inside the hover-inflated zone of a side that can navigate).
+    pub(super) fn edge_nav_hovered_at(&self, pos: egui::Pos2) -> bool {
+        let Some(screen) = self.edge_nav_screen() else {
+            return false;
+        };
+        let (can_prev, can_next) = self.edge_nav_can_navigate();
+        if !can_prev && !can_next {
+            return false;
+        }
+        let (left, right) = edge_nav_zones(screen);
+        (can_prev && left.expand(EDGE_NAV_HOVER_INFLATE).contains(pos))
+            || (can_next && right.expand(EDGE_NAV_HOVER_INFLATE).contains(pos))
+    }
+
+    /// Direction for a left-click at the live cursor, when it lands on an
+    /// edge-navigation button. Uses the last cursor event (physical pixels)
+    /// converted with the window scale, like `pointer_over_hud`.
+    pub(super) fn edge_nav_direction_at_cursor(&self) -> Option<i32> {
+        let (x, y) = self.hud_cursor?;
+        let window = self.window.as_ref()?;
+        let scale = window.scale_factor() as f32;
+        if scale <= 0.0 {
+            return None;
+        }
+        let pos = egui::pos2((x / f64::from(scale)) as f32, (y / f64::from(scale)) as f32);
+        self.edge_nav_direction_at(pos)
+    }
+
+    /// Draws the hover-revealed left/right edge-navigation pills: hidden
+    /// during normal viewing, shown (chevron on a translucent pill) only
+    /// while the pointer is in the corresponding edge zone. Pure painter
+    /// output — clicks are gated geometrically in the window-event handler
+    /// (`edge_nav_direction_at_cursor`), so no egui widget takes focus.
+    pub(super) fn draw_edge_nav(&self, ctx: &egui::Context) {
+        let Some(pos) = ctx.input(|input| input.pointer.latest_pos()) else {
+            return;
+        };
+        if self.camera.is_none() {
+            return;
+        }
+        let Some(screen) = self.edge_nav_screen() else {
+            return;
+        };
+        let (can_prev, can_next) = self.edge_nav_can_navigate();
+        if !can_prev && !can_next {
+            return;
+        }
+        let (left, right) = edge_nav_zones(screen);
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let paint = |rect: egui::Rect, previous: bool| {
+            painter.rect_filled(
+                rect,
+                egui::CornerRadius::same(12),
+                egui::Color32::from_black_alpha(120),
+            );
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::same(12),
+                egui::Stroke::new(1.0, egui::Color32::from_white_alpha(70)),
+                egui::StrokeKind::Inside,
+            );
+            let mid = rect.center();
+            let points = if previous {
+                vec![
+                    egui::pos2(mid.x + 7.0, mid.y - 15.0),
+                    egui::pos2(mid.x - 7.0, mid.y),
+                    egui::pos2(mid.x + 7.0, mid.y + 15.0),
+                ]
+            } else {
+                vec![
+                    egui::pos2(mid.x - 7.0, mid.y - 15.0),
+                    egui::pos2(mid.x + 7.0, mid.y),
+                    egui::pos2(mid.x - 7.0, mid.y + 15.0),
+                ]
+            };
+            painter.add(egui::Shape::line(
+                points,
+                egui::Stroke::new(2.5, egui::Color32::from_white_alpha(210)),
+            ));
+        };
+        if can_prev && left.expand(EDGE_NAV_HOVER_INFLATE).contains(pos) {
+            paint(left, true);
+        }
+        if can_next && right.expand(EDGE_NAV_HOVER_INFLATE).contains(pos) {
+            paint(right, false);
+        }
     }
 
     /// Scrolls the filmstrip with the wheel. Vertical wheel motion is mapped to
@@ -580,6 +742,27 @@ pub(super) fn evict_thumb_indices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_nav_zones_are_centred_pills_inset_from_both_edges() {
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1400.0, 900.0));
+        let (left, right) = edge_nav_zones(screen);
+        assert_eq!(left.min.x, EDGE_NAV_MARGIN);
+        assert_eq!(right.max.x, 1400.0 - EDGE_NAV_MARGIN);
+        assert_eq!(left.width(), EDGE_NAV_WIDTH);
+        assert_eq!(left.height(), EDGE_NAV_HEIGHT);
+        // Vertically centred on both sides.
+        assert!((left.center().y - 450.0).abs() < 1e-4);
+        assert!((right.center().y - 450.0).abs() < 1e-4);
+        assert!(left.contains(egui::pos2(30.0, 450.0)));
+        assert!(right.contains(egui::pos2(1370.0, 450.0)));
+        assert!(!left.contains(egui::pos2(700.0, 450.0)));
+        // Tiny heights clamp the pill to the screen instead of overflowing.
+        let tiny = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(300.0, 100.0));
+        let (left, _right) = edge_nav_zones(tiny);
+        assert_eq!(left.height(), 100.0);
+        assert_eq!(left.min.y, 0.0);
+    }
 
     #[test]
     fn eviction_drops_the_oldest_unprotected_thumbnails_first() {

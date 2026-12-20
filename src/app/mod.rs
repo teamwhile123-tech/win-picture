@@ -590,7 +590,23 @@ impl WinPicApp {
 
     fn handle_cursor_moved(&mut self, position: PhysicalPosition<f64>) {
         let current = Point::new(position.x, position.y);
+        // Edge-navigation pills appear/disappear purely on hover; when the
+        // pointer crosses a zone boundary while the loop is otherwise
+        // parked in `Wait`, request the frame that paints (or clears) them.
+        let scale = self
+            .window
+            .as_ref()
+            .map_or(1.0, |window| window.scale_factor());
+        let to_logical =
+            |point: &Point| egui::pos2((point.x / scale) as f32, (point.y / scale) as f32);
+        let was_hovered = self
+            .cursor
+            .as_ref()
+            .is_some_and(|point| self.edge_nav_hovered_at(to_logical(point)));
         self.cursor = Some(current);
+        if was_hovered != self.edge_nav_hovered_at(to_logical(&current)) {
+            self.request_redraw();
+        }
 
         let Some(camera) = self.camera.as_mut() else {
             return;
@@ -1196,6 +1212,10 @@ impl WinPicApp {
                 if let Some(info) = hud_info.as_ref() {
                     hud_output = hud.show(ui.ctx(), &info.info(), &strings, dark_mode, hud_now);
                 }
+                // Hover-revealed edge pills for previous/next (hidden while
+                // the pointer is elsewhere); clicks are gated geometrically
+                // in the window-event handler.
+                self.draw_edge_nav(ui.ctx());
                 if let Some(listing) = filmstrip_listing.as_deref() {
                     filmstrip_output = filmstrip.show(
                         ui.ctx(),
@@ -1554,7 +1574,16 @@ impl ApplicationHandler<AppEvent> for WinPicApp {
                 button: MouseButton::Left,
                 ..
             } => {
-                if !consumed && !self.pointer_over_hud() && !self.pointer_over_filmstrip() {
+                if !consumed
+                    && !self.pointer_over_hud()
+                    && !self.pointer_over_filmstrip()
+                    && *state == ElementState::Pressed
+                    && let Some(direction) = self.edge_nav_direction_at_cursor()
+                {
+                    // Click on a hover-revealed edge pill: switch image
+                    // instead of arming a drag / double-click zoom.
+                    self.navigate_relative(direction);
+                } else if !consumed && !self.pointer_over_hud() && !self.pointer_over_filmstrip() {
                     self.handle_left_button(*state);
                 } else if *state == ElementState::Released {
                     self.drag_last = None;
@@ -1596,6 +1625,8 @@ impl ApplicationHandler<AppEvent> for WinPicApp {
             WindowEvent::CursorLeft { .. } => {
                 // Keep the HUD alive only while the pointer is inside the window.
                 self.hud_cursor = None;
+                // Also clear any hover-revealed edge-navigation pill.
+                self.request_redraw();
             }
             _ => {}
         }
