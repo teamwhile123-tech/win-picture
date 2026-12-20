@@ -93,9 +93,6 @@ use crate::trace;
 
 use super::lru::ByteLru;
 
-/// Default byte budget for the decoded-asset LRU (512 MiB).
-pub const DEFAULT_CAPACITY_BYTES: u64 = 512 * 1024 * 1024;
-
 /// Configuration for an [`AssetPool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolConfig {
@@ -106,15 +103,20 @@ pub struct PoolConfig {
 }
 
 impl Default for PoolConfig {
-    /// `workers` is `available_parallelism() - 1` clamped to `2..=4` and the
-    /// cache budget is 512 MiB.
+    /// `workers` is `available_parallelism() - 1` clamped to `2..=4`, further
+    /// limited by the available physical memory (see
+    /// [`crate::memory::decode_worker_limit`]); the cache budget is derived
+    /// from the physical memory as well (see
+    /// [`crate::memory::cache_capacity_bytes`], twice the per-image decode
+    /// budget, 1 GiB ..= 4 GiB on supported platforms).
     fn default() -> Self {
         let cores = thread::available_parallelism()
             .map(|count| count.get())
             .unwrap_or(2);
+        let core_workers = cores.saturating_sub(1).clamp(2, 4);
         Self {
-            workers: cores.saturating_sub(1).clamp(2, 4),
-            capacity_bytes: DEFAULT_CAPACITY_BYTES,
+            workers: crate::memory::decode_worker_limit(core_workers),
+            capacity_bytes: crate::memory::cache_capacity_bytes(),
         }
     }
 }
@@ -1282,12 +1284,13 @@ mod tests {
     #[test]
     fn default_config_matches_spec() {
         let config = PoolConfig::default();
+        assert!(config.workers >= 1, "at least one worker is required");
+        assert!(config.workers <= 4, "workers must be capped at 4");
+        assert_eq!(config.capacity_bytes, crate::memory::cache_capacity_bytes());
         assert!(
-            (2..=4).contains(&config.workers),
-            "workers must be clamped to 2..=4, got {}",
-            config.workers
+            config.capacity_bytes >= crate::memory::decode_alloc_budget(),
+            "the cache must be able to hold the largest decodable image"
         );
-        assert_eq!(config.capacity_bytes, 512 * 1024 * 1024);
     }
 
     #[test]

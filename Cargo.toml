@@ -19,6 +19,10 @@ notify = { version = "9.0", default-features = false }
 pollster = "0.4"
 wgpu = { version = "30.0", default-features = false, features = ["std", "dx12", "wgsl"] }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+# M5c: reduced-IDCT JPEG decoding for filmstrip thumbnails (already a
+# transitive dependency of `image`; used directly only to decode small
+# reduced-size frames instead of allocating the full RGBA8 buffer).
+zune-jpeg = "0.5.17"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62.2", features = [
@@ -33,6 +37,7 @@ windows = { version = "0.62.2", features = [
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_SystemInformation",
     "Win32_System_Ole",
     "Win32_System_Pipes",
     "Win32_System_Registry",

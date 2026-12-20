@@ -2936,6 +2936,7 @@ dependencies = [
  "wgpu",
  "windows",
  "winit",
+ "zune-jpeg",
 ]
 
 [[package]]

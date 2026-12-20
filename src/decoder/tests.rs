@@ -604,41 +604,44 @@ fn images_over_max_dimension_are_rejected_as_too_large() {
 
 #[test]
 fn rgba_output_over_alloc_budget_is_rejected_before_decoding() {
-    // `over_alloc_rgba.bmp` is a 54-byte BMP header claiming 12000x12000 px and
-    // contains no pixel data at all. The RGB buffer would fit (432_000_000 bytes),
-    // but the RGBA8 output needs 576_000_000 bytes > 512 MiB. The image must be
-    // rejected from its header alone, before any pixel decoding could fail on the
-    // missing data.
+    // `over_alloc_rgba.bmp` is a 54-byte BMP header claiming 24000x24000 px and
+    // contains no pixel data at all. The RGB buffer would fit under the 2 GiB
+    // cap (1_728_000_000 bytes), but the RGBA8 output needs 2_304_000_000 bytes.
+    // The image must be rejected from its header alone, before any pixel
+    // decoding could fail on the missing data.
+    let limit = crate::memory::decode_alloc_budget();
+    assert!(limit <= crate::memory::MAX_DECODE_BUDGET_BYTES);
     let err = match decode_bytes(&fixture("over_alloc_rgba.bmp")) {
-        Ok(_) => panic!("12000x12000 BMP must be rejected by the allocation budget"),
+        Ok(_) => panic!("24000x24000 BMP must be rejected by the allocation budget"),
         Err(err) => err,
     };
     assert_eq!(
         err,
         DecodeError::Alloc {
-            width: Some(12_000),
-            height: Some(12_000),
-            required_bytes: Some(576_000_000),
-            limit_bytes: MAX_DECODE_ALLOC_BYTES,
+            width: Some(24_000),
+            height: Some(24_000),
+            required_bytes: Some(2_304_000_000),
+            limit_bytes: limit,
         }
     );
     let message = err.to_string();
-    assert!(message.contains("12000x12000"), "{message}");
-    assert!(message.contains("576000000"), "{message}");
-    assert!(
-        message.contains(&MAX_DECODE_ALLOC_BYTES.to_string()),
-        "{message}"
-    );
+    assert!(message.contains("24000x24000"), "{message}");
+    assert!(message.contains("2304000000"), "{message}");
+    assert!(message.contains(&limit.to_string()), "{message}");
+    assert!(message.contains("RGBA8"), "{message}");
+    assert!(message.contains("compressed file"), "{message}");
 }
 
 #[test]
 fn decoder_output_over_alloc_budget_is_rejected() {
-    // `over_alloc_16bit.png` is a valid 8200x8200 RGBA16 PNG. The final RGBA8
-    // buffer would be only 268_960_000 bytes, but the decoder's native RGBA16
-    // buffer is 537_920_000 bytes, which is over the 536_870_912-byte budget.
-    // The image must be rejected without producing that allocation.
+    // `over_alloc_16bit.png` is a valid 16400x16400 RGBA16 PNG. The final RGBA8
+    // buffer would be only 1_075_840_000 bytes, but the decoder's native RGBA16
+    // buffer is 2_151_680_000 bytes, which is over the 2 GiB cap (the runtime
+    // budget never exceeds it). The image must be rejected without producing
+    // that allocation.
+    let limit = crate::memory::decode_alloc_budget();
     let err = match decode_bytes(&fixture("over_alloc_16bit.png")) {
-        Ok(_) => panic!("8200x8200 RGBA16 PNG must be rejected by the allocation budget"),
+        Ok(_) => panic!("16400x16400 RGBA16 PNG must be rejected by the allocation budget"),
         Err(err) => err,
     };
     match err {
@@ -648,7 +651,7 @@ fn decoder_output_over_alloc_budget_is_rejected() {
             required_bytes,
             limit_bytes,
         } => {
-            assert_eq!(limit_bytes, MAX_DECODE_ALLOC_BYTES);
+            assert_eq!(limit_bytes, limit);
             if let Some(required) = required_bytes {
                 assert!(
                     required > limit_bytes,
@@ -656,7 +659,7 @@ fn decoder_output_over_alloc_budget_is_rejected() {
                 );
             }
             if let (Some(width), Some(height)) = (width, height) {
-                assert_eq!((width, height), (8200, 8200));
+                assert_eq!((width, height), (16400, 16400));
             }
         }
         other => panic!("expected DecodeError::Alloc, got {other:?}"),
@@ -817,7 +820,11 @@ fn public_types_are_send_sync_and_cloneable() {
 #[test]
 fn constants_and_image_helpers_have_the_documented_values() {
     assert_eq!(MAX_IMAGE_DIMENSION, 32_768);
-    assert_eq!(MAX_DECODE_ALLOC_BYTES, 512 * 1024 * 1024);
+    assert_eq!(crate::memory::MIN_DECODE_BUDGET_BYTES, 512 * 1024 * 1024);
+    assert_eq!(
+        crate::memory::MAX_DECODE_BUDGET_BYTES,
+        2 * 1024 * 1024 * 1024
+    );
 
     let image = decode_bytes(&fixture("rgb.png")).expect("rgb.png should decode");
     assert_eq!(image.pixel(0, 0), Some(RED));
@@ -1430,4 +1437,169 @@ fn color_management_off_keeps_raw_pixels_in_single_frame_containers() {
     };
     let pixel = image.pixel(8, 8).unwrap();
     assert_near(pixel, [200, 100, 50, 255], 10);
+}
+
+// --------------------------------------------------------------------------- //
+// M5c: dynamic decode budget and reduced-IDCT JPEG thumbnails
+// --------------------------------------------------------------------------- //
+
+/// Builds a 54-byte 24-bit BMP header with the given dimensions (no pixels).
+fn bmp_header(width: i32, height: i32) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(54);
+    bytes.extend_from_slice(b"BM");
+    bytes.extend_from_slice(&54u32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&54u32.to_le_bytes());
+    bytes.extend_from_slice(&40u32.to_le_bytes());
+    bytes.extend_from_slice(&width.to_le_bytes());
+    bytes.extend_from_slice(&height.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&24u16.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // image size
+    bytes.extend_from_slice(&0i32.to_le_bytes()); // x pixels/m
+    bytes.extend_from_slice(&0i32.to_le_bytes()); // y pixels/m
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // palette
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // important colors
+    bytes
+}
+
+#[test]
+fn reported_14256x9504_image_is_only_rejected_when_the_runtime_budget_is_too_small() {
+    // The user's 17 MB JPEG decodes to 14256 x 9504 RGBA8 = 541,956,096 bytes
+    // (~516.8 MiB). With the old fixed 512 MiB limit it was always rejected;
+    // now it depends on the runtime budget. The header-only BMP lets us run
+    // the pre-decode checks without allocating the image.
+    let required = 14_256u64 * 9_504 * 4;
+    assert_eq!(required, 541_956_096);
+    let budget = crate::memory::decode_alloc_budget();
+    let result = decode_bytes(&bmp_header(14_256, 9_504));
+    match result {
+        Err(DecodeError::Alloc {
+            width,
+            height,
+            required_bytes,
+            limit_bytes,
+        }) => {
+            assert!(
+                budget < required,
+                "a {budget}-byte budget must cover {required} bytes"
+            );
+            assert_eq!(limit_bytes, budget);
+            assert_eq!((width, height), (Some(14_256), Some(9_504)));
+            assert_eq!(required_bytes, Some(required));
+        }
+        // The header passes the budget check, so decoding fails on the missing
+        // pixel data rather than on memory.
+        Err(DecodeError::Image { format, .. }) => {
+            assert!(
+                budget >= required,
+                "a {budget}-byte budget must reject {required} bytes before decoding"
+            );
+            assert_eq!(format, Some(ImageFormat::Bmp));
+        }
+        other => panic!("unexpected result for the 14256x9504 header: {other:?}"),
+    }
+}
+
+#[test]
+fn jpeg_thumbnail_scale_picks_the_smallest_scale_reaching_the_target() {
+    use zune_jpeg::JpegScale;
+    // 14256x9504 at 128 px: even 1/8 (1782x1188) is far above the target.
+    assert_eq!(
+        jpeg_thumbnail_scale(14_256, 9_504, 128),
+        Some(JpegScale::Eighth)
+    );
+    // 320x160: 1/4 (80x40) is too small, 1/2 (160x80) reaches 128.
+    assert_eq!(jpeg_thumbnail_scale(320, 160, 128), Some(JpegScale::Half));
+    assert_eq!(jpeg_thumbnail_scale(320, 160, 160), Some(JpegScale::Half));
+    // Just above 160 needs 5/8 (200x100).
+    assert_eq!(
+        jpeg_thumbnail_scale(320, 160, 161),
+        Some(JpegScale::FiveEighths)
+    );
+    // A source already smaller than the target uses the full decode path.
+    assert_eq!(jpeg_thumbnail_scale(100, 50, 128), None);
+    assert_eq!(jpeg_thumbnail_scale(320, 160, 0), None);
+}
+
+#[test]
+fn jpeg_thumbnail_decode_uses_reduced_idct_and_stays_opaque() {
+    // 320x160 quadrants: TL red, TR green, BL blue, BR white. With a 128 px
+    // target the reduced 1/2 scale produces a 160x80 image.
+    let image = decode_thumbnail_file(&fixture_path("thumb_quadrants.jpg"), 128)
+        .expect("thumb_quadrants.jpg should decode");
+    assert_eq!((image.width, image.height), (160, 80));
+    assert!(image.opaque, "JPEG thumbnails are opaque");
+    assert_tight(&image);
+    assert_near(image.pixel(40, 20).unwrap(), [255, 0, 0, 255], 12);
+    assert_near(image.pixel(120, 20).unwrap(), [0, 255, 0, 255], 12);
+    assert_near(image.pixel(40, 60).unwrap(), [0, 0, 255, 255], 12);
+    assert_near(image.pixel(120, 60).unwrap(), [255, 255, 255, 255], 12);
+}
+
+#[test]
+fn jpeg_thumbnail_decode_applies_exif_orientation() {
+    // Orientation 6 = rotate 90 degrees clockwise: 320x160 -> 160x320 at full
+    // size, 80x160 at the 1/2 reduced scale. Source quadrants TL red, TR green,
+    // BL blue, BR white become TL blue, TR red, BL white, BR green.
+    let image = decode_thumbnail_file(&fixture_path("thumb_orient6.jpg"), 128)
+        .expect("thumb_orient6.jpg should decode");
+    assert_eq!((image.width, image.height), (80, 160));
+    assert!(image.opaque);
+    assert_tight(&image);
+    assert_near(image.pixel(20, 20).unwrap(), [0, 0, 255, 255], 12);
+    assert_near(image.pixel(60, 20).unwrap(), [255, 0, 0, 255], 12);
+    assert_near(image.pixel(20, 140).unwrap(), [255, 255, 255, 255], 12);
+    assert_near(image.pixel(60, 140).unwrap(), [0, 255, 0, 255], 12);
+}
+
+#[test]
+fn jpeg_thumbnail_decode_applies_icc_conversion() {
+    let _guard = ColorGuard::new(true);
+    let image = decode_thumbnail_file(&fixture_path("thumb_p3.jpg"), 128)
+        .expect("thumb_p3.jpg should decode");
+    assert_eq!((image.width, image.height), (160, 80));
+    // Same P3 -> sRGB reference as the full-size ICC test (within JPEG loss).
+    assert_near(image.pixel(40, 20).unwrap(), [216, 93, 24, 255], 10);
+    assert_near(image.pixel(120, 20).unwrap(), [192, 117, 40, 255], 10);
+    assert_near(image.pixel(40, 60).unwrap(), [129, 129, 129, 255], 10);
+    assert_near(image.pixel(120, 60).unwrap(), [0, 205, 72, 255], 10);
+    assert!(image.icc_profile.is_none(), "profile must be consumed");
+}
+
+#[test]
+fn jpeg_thumbnail_decode_honours_disabled_color_management() {
+    let _guard = ColorGuard::new(false);
+    let image = decode_thumbnail_file(&fixture_path("thumb_p3.jpg"), 128)
+        .expect("thumb_p3.jpg should decode");
+    assert_eq!((image.width, image.height), (160, 80));
+    // Raw P3 values (200, 100, 50) etc. are kept when colour management is off.
+    assert_near(image.pixel(40, 20).unwrap(), [200, 100, 50, 255], 12);
+    assert_near(image.pixel(120, 60).unwrap(), [30, 200, 90, 255], 12);
+    assert!(image.icc_profile.is_none(), "profile is still consumed");
+}
+
+#[test]
+fn jpeg_thumbnail_decode_falls_back_to_full_decode_for_small_images() {
+    // 16x8 is smaller than the 128 px target, so no reduced scale applies.
+    let image =
+        decode_thumbnail_file(&fixture_path("photo.jpg"), 128).expect("photo.jpg should decode");
+    assert_eq!((image.width, image.height), (16, 8));
+    assert_eq!(
+        image,
+        decode_file(&fixture_path("photo.jpg")).expect("full decode")
+    );
+}
+
+#[test]
+fn thumbnail_decode_handles_non_jpeg_formats_and_missing_files() {
+    // Non-JPEG files use the normal decoder unchanged.
+    let png = decode_thumbnail_file(&fixture_path("rgb.png"), 128).expect("rgb.png");
+    assert_eq!((png.width, png.height), (3, 2));
+    assert_eq!(png, decode_file(&fixture_path("rgb.png")).unwrap());
+    // Missing files produce the same I/O error as decode_file.
+    let missing = fixture_dir().join("no-such-file.jpg");
+    let err = decode_thumbnail_file(&missing, 128).expect_err("missing file must fail");
+    assert!(matches!(err, DecodeError::Io { .. }), "got {err:?}");
 }

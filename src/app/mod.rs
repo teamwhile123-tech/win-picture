@@ -1129,7 +1129,7 @@ impl WinPicApp {
         let mut filmstrip_output = FilmstripOutput::default();
         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
             if !has_image {
-                self.draw_placeholder_ui(ui);
+                self.draw_placeholder_ui(ui.ctx());
             } else {
                 if let Some(info) = hud_info.as_ref() {
                     hud_output = hud.show(ui.ctx(), &info.info(), &strings, dark_mode, hud_now);
@@ -1250,159 +1250,25 @@ impl WinPicApp {
         }
     }
 
-    fn draw_placeholder_ui(&self, ui: &mut egui::Ui) {
-        let panel_fill = if self.dark_mode {
-            egui::Color32::from_rgb(18, 18, 20)
-        } else {
-            egui::Color32::from_rgb(243, 243, 245)
+    /// Builds the placeholder page state and draws it as a non-interactive
+    /// Background `Area` (see [`crate::ui::placeholder`]). The page never
+    /// consumes pointer input, so right-click and the Back/Forward side
+    /// buttons work on the drop-hint, scanning, empty-folder and error pages.
+    fn draw_placeholder_ui(&self, ctx: &egui::Context) {
+        let state = crate::ui::placeholder::PlaceholderState {
+            dark_mode: self.dark_mode,
+            hovered_file: self.hovered_file,
+            loading_error: self.loading_error.as_deref(),
+            scan_error: self.scan_error,
+            pending_decode: self.pending_decode,
+            scanning: self.scanning,
+            empty_directory: self.empty_directory,
+            current_file: self.current_file.as_deref(),
+            directory_dir: self.directory_dir.as_deref(),
+            startup_elapsed_ms: self.startup_elapsed_ms,
+            strings: &self.strings,
         };
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(panel_fill))
-            .show(ui, |ui| {
-                ui.centered_and_justified(|ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(ui.available_height() * 0.34);
-
-                        let title_color = if self.hovered_file {
-                            egui::Color32::from_rgb(96, 165, 250)
-                        } else if self.dark_mode {
-                            egui::Color32::from_rgb(240, 240, 244)
-                        } else {
-                            egui::Color32::from_rgb(28, 28, 32)
-                        };
-
-                        let sub_color = if self.dark_mode {
-                            egui::Color32::from_rgb(156, 163, 175)
-                        } else {
-                            egui::Color32::from_rgb(90, 96, 108)
-                        };
-
-                        if self.loading_error.is_some() {
-                            ui.label(
-                                egui::RichText::new(if self.scan_error {
-                                    self.strings.scan_error_title
-                                } else {
-                                    self.strings.error_title
-                                })
-                                .size(22.0)
-                                .color(egui::Color32::from_rgb(248, 113, 113)),
-                            );
-                            ui.add_space(8.0);
-                            if let Some(error) = &self.loading_error {
-                                // Long paths/OS messages must wrap on narrow windows.
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(error).size(13.0).color(sub_color),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                            if let Some(path) = &self.current_file {
-                                ui.add_space(10.0);
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{}{}",
-                                        self.strings.current_file_label,
-                                        path.display()
-                                    ))
-                                    .size(12.0)
-                                    .color(sub_color),
-                                );
-                            }
-                            ui.add_space(18.0);
-                            ui.label(
-                                egui::RichText::new(self.strings.drop_hint_sub)
-                                    .size(12.0)
-                                    .color(sub_color),
-                            );
-                        } else if self.pending_decode {
-                            ui.label(
-                                egui::RichText::new(if self.scanning {
-                                    self.strings.scanning_label
-                                } else {
-                                    self.strings.loading_label
-                                })
-                                .size(21.0)
-                                .color(title_color),
-                            );
-                            ui.add_space(10.0);
-                            if let Some(path) = &self.current_file {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{}{}",
-                                        self.strings.current_file_label,
-                                        path.display()
-                                    ))
-                                    .size(13.0)
-                                    .color(egui::Color32::from_rgb(96, 165, 250)),
-                                );
-                            }
-                        } else if self.empty_directory {
-                            ui.label(
-                                egui::RichText::new(self.strings.empty_directory_title)
-                                    .size(22.0)
-                                    .color(title_color),
-                            );
-                            ui.add_space(8.0);
-                            ui.label(
-                                egui::RichText::new(self.strings.empty_directory_sub)
-                                    .size(13.0)
-                                    .color(sub_color),
-                            );
-                            if let Some(dir) = &self.directory_dir {
-                                ui.add_space(14.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(format!(
-                                            "{}{}",
-                                            self.strings.current_file_label,
-                                            dir.display()
-                                        ))
-                                        .size(12.0)
-                                        .color(sub_color),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                        } else {
-                            ui.label(
-                                egui::RichText::new(self.strings.drop_hint_title)
-                                    .size(22.0)
-                                    .color(title_color),
-                            );
-                            ui.add_space(8.0);
-                            ui.label(
-                                egui::RichText::new(self.strings.drop_hint_sub)
-                                    .size(13.0)
-                                    .color(sub_color),
-                            );
-
-                            if let Some(path) = &self.current_file {
-                                ui.add_space(18.0);
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{}{}",
-                                        self.strings.current_file_label,
-                                        path.display()
-                                    ))
-                                    .size(13.0)
-                                    .color(egui::Color32::from_rgb(96, 165, 250)),
-                                );
-                            }
-
-                            ui.add_space(14.0);
-                            let status_text = match self.startup_elapsed_ms {
-                                Some(ms) => {
-                                    format!("{} · {:.1} ms", self.strings.ready_status, ms)
-                                }
-                                None => self.strings.ready_status.to_owned(),
-                            };
-                            ui.label(egui::RichText::new(status_text).size(11.5).color(sub_color));
-                        }
-                    });
-                });
-            });
+        crate::ui::placeholder::show(ctx, &state);
     }
 }
 

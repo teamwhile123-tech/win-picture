@@ -42,6 +42,7 @@
   - 基础高效解码：`image`（内置 `zune-jpeg` 等 SIMD 加速解码器）、`zune-png`、`image-webp`
   - 高级格式：`jxl-oxide`（JPEG XL）、`ravif`/`dav1d`（AVIF）、`resvg`（SVG 矢量按缩放率无损光栅化）、`rawler`（RAW 相机格式内嵌预览提取与解码）
   - Windows 编解码兜底：通过 `windows` crate 调用 **WIC (Windows Imaging Component)** 支持用户系统已安装的 HEIC/HEIF/WebP 扩展格式
+- **内存预算（M5c）**：单缓冲区解码预算与资源缓存容量由 `src/memory.rs` 按物理内存一次性计算：解码预算 = `min(总内存, 2 × 可用内存) / 8` 限制在 512 MiB–2 GiB，缓存 = 2 × 解码预算（≤ 可用内存一半、≥ 解码预算），解码线程按每线程 `3 × 预算` 限流；胶片条 JPEG 缩略图用 `zune-jpeg` reduced-IDCT 降采样，不分配整幅 RGBA8。
 - **高速缩放与缩略图**：`fast_image_resize`（AVX2/SSE4.1 SIMD 加速，瞬间生成缩略图）
 - **色彩管理与元数据**：`qcms`（ICC 色彩配置文件转换至显示器 sRGB/Display P3）、`kamadak-exif`（极速解析 EXIF 拍摄参数与 Orientation 自动旋转）
 - **GUI 与原生外观策略**：采用 `wgpu`（DX12）渲染画布，窗口集成 Windows 11 原生 Mica/Acrylic 背景、系统深浅色标题栏、`IFileOpenDialog` 原生文件选择器与 Win32 原生右键上下文菜单（或 Fluent 风格 HUD），在保证原生外观质感的同时不限制二进制体积。
@@ -66,7 +67,7 @@ flowchart LR
     
     Main -->|"当前索引 N 变更"| CacheMgr
     CacheMgr -->|"取消过期任务 / 派发 N-2..N+2"| Pool["Rayon 多核解码池"]
-    Pool -->|"写入内存 LRU"| MemCache["解码后图像内存池 (限制如 512MB)"]
+    Pool -->|"写入内存 LRU"| MemCache["解码后图像内存池 (按物理内存 1–4 GiB 动态预算)"]
     MemCache -->|"异步上传"| GpuCache["wgpu 纹理缓存 (当前图 + 邻近图)"]
     GpuCache --> Main
     
@@ -223,7 +224,7 @@ win_picture/
     │   └── wic.rs           # Windows WIC 兜底解码器 (HEIC 等)
     ├── cache/
     │   ├── mod.rs
-    │   ├── memory.rs        # 基于字节容量的解码后内存 LRU 缓存
+    │   ├── memory.rs        # 基于字节容量的解码后内存 LRU 缓存（按物理内存动态容量，见 src/memory.rs）
     │   └── prefetcher.rs    # 滑动窗口预读调度 & 过期任务 CancellationToken
     ├── render/
     │   ├── mod.rs

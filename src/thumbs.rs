@@ -29,7 +29,7 @@ use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 
 use crate::cache::{ByteLru, PathKey};
-use crate::decoder::{DecodedImage, decode_file};
+use crate::decoder::{DecodedImage, decode_thumbnail_file};
 use crate::trace;
 
 /// Default longest side of a thumbnail, in pixels.
@@ -372,7 +372,12 @@ fn worker_loop(shared: Arc<Shared>) {
         };
         let started = std::time::Instant::now();
         let produced = panic::catch_unwind(AssertUnwindSafe(|| {
-            let image = decode_file(&item.path).map_err(|err| err.to_string())?;
+            // JPEGs are decoded with a reduced IDCT (at least `max_side` on
+            // the longest side), so a 14256x9504 photo costs a few MiB
+            // instead of the ~517 MiB full RGBA8 frame. Other formats and
+            // small/lossless JPEGs fall back to a full decode.
+            let image = decode_thumbnail_file(&item.path, shared.max_side)
+                .map_err(|err| err.to_string())?;
             generate_thumbnail(&image, shared.max_side)
         }));
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -435,6 +440,7 @@ fn worker_loop(shared: Arc<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decoder::decode_file;
     use std::sync::mpsc::{Receiver, RecvTimeoutError};
     use std::time::{Duration, Instant};
 

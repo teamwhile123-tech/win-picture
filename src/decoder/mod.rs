@@ -39,10 +39,11 @@
 //! * **EXIF orientation**: the orientation reported by the decoder is applied before
 //!   the final RGBA8 conversion, so width/height already reflect the upright image.
 //! * **Hard limits**: width/height above [`MAX_IMAGE_DIMENSION`] are rejected, and
-//!   both the decoder output buffer and the final RGBA8 buffer must fit in
-//!   [`MAX_DECODE_ALLOC_BYTES`]. Sizes are validated *before* the corresponding
-//!   allocation happens, including for decoders that ignore `Limits::max_alloc`
-//!   (BMP and WebP do).
+//!   both the decoder output buffer and the final RGBA8 buffer must fit in the
+//!   runtime decode memory budget (see [`crate::memory::decode_alloc_budget`]:
+//!   512 MiB minimum, up to 2 GiB on machines with more free memory). Sizes are
+//!   validated *before* the corresponding allocation happens, including for
+//!   decoders that ignore `Limits::max_alloc` (BMP and WebP do).
 //!
 //! The output is always tightly packed, straight-alpha RGBA8 (sRGB-encoded, no
 //! colour-management conversion is applied), ready for a `wgpu::TextureFormat::Rgba8Unorm`
@@ -60,21 +61,16 @@ use image::metadata::{LoopCount as ImageLoopCount, Orientation};
 use image::{
     AnimationDecoder, DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageReader, Limits,
 };
+use zune_jpeg::JpegDecoder;
+use zune_jpeg::zune_core::bytestream::ZCursor;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
 
 /// Maximum accepted image width or height, in pixels.
 ///
 /// Images with either dimension larger than this are rejected with
 /// [`DecodeError::TooLarge`].
 pub const MAX_IMAGE_DIMENSION: u32 = 32_768;
-
-/// Decode memory budget, in bytes (512 MiB).
-///
-/// Every individual buffer allocated while decoding is bounded by this value:
-/// the decoder's native output buffer (e.g. RGB8 / RGBA16) as well as the final
-/// RGBA8 buffer. At 4 bytes per pixel this allows up to 134,217,728 pixels
-/// (128 Mi pixels, e.g. 8192 x 16384). The value matches the `image` crate's own
-/// default `Limits::max_alloc`.
-pub const MAX_DECODE_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Maximum accepted source file size, in bytes (512 MiB).
 ///
@@ -303,7 +299,8 @@ pub enum DecodeError {
         /// The applicable limit ([`MAX_IMAGE_DIMENSION`]).
         max_dimension: u32,
     },
-    /// Decoding the image would need more memory than [`MAX_DECODE_ALLOC_BYTES`].
+    /// Decoding the image would need more memory than the runtime decode
+    /// budget (see [`crate::memory::decode_alloc_budget`]).
     Alloc {
         /// Width of the image, when known.
         width: Option<u32>,
@@ -311,7 +308,7 @@ pub enum DecodeError {
         height: Option<u32>,
         /// Bytes that would be needed, when known exactly.
         required_bytes: Option<u64>,
-        /// The applicable limit ([`MAX_DECODE_ALLOC_BYTES`]).
+        /// The applicable limit: the runtime decode budget, in bytes.
         limit_bytes: u64,
     },
     /// The content does not start with the signature of any supported image
@@ -380,15 +377,19 @@ impl fmt::Display for DecodeError {
             } => match (width, height, required_bytes) {
                 (Some(width), Some(height), Some(required)) => write!(
                     f,
-                    "image {width}x{height} requires {required} bytes of memory to decode, exceeding the decode memory limit of {limit_bytes} bytes"
+                    "image {width}x{height} needs {required} bytes ({:.1} MiB) of RGBA8 memory to decode; the compressed file can be much smaller. This exceeds the current decode memory budget of {limit_bytes} bytes ({:.1} MiB)",
+                    mebibytes(*required),
+                    mebibytes(*limit_bytes)
                 ),
                 (Some(width), Some(height), None) => write!(
                     f,
-                    "decoding image {width}x{height} requires more memory than the decode memory limit of {limit_bytes} bytes"
+                    "decoding image {width}x{height} needs more RGBA8 memory than the current decode memory budget of {limit_bytes} bytes ({:.1} MiB)",
+                    mebibytes(*limit_bytes)
                 ),
                 _ => write!(
                     f,
-                    "decoding image requires more memory than the decode memory limit of {limit_bytes} bytes"
+                    "decoding image needs more RGBA8 memory than the current decode memory budget of {limit_bytes} bytes ({:.1} MiB)",
+                    mebibytes(*limit_bytes)
                 ),
             },
             DecodeError::UnknownFormat => write!(
@@ -414,6 +415,11 @@ impl fmt::Display for DecodeError {
 }
 
 impl std::error::Error for DecodeError {}
+
+/// Converts a byte count to MiB for human-readable error messages.
+fn mebibytes(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
 
 /// Short, user-facing label for an [`ImageFormat`].
 fn format_label(format: ImageFormat) -> &'static str {
@@ -546,6 +552,173 @@ pub fn decode_file(path: &Path) -> Result<DecodedImage, DecodeError> {
         return vector::decode_svg_bytes(&bytes, path.parent());
     }
     decode_bytes(&bytes)
+}
+
+/// Decodes the image file at `path` for thumbnail generation.
+///
+/// This is [`decode_file`] with one optimisation: a JPEG is decoded with a
+/// reduced IDCT ([`zune_jpeg`]) at the smallest scale whose longest side is
+/// still at least `min_longest_side`, instead of materialising the full
+/// RGBA8 frame. A 14256x9504 JPEG therefore costs about 6 MiB (1/8 scale,
+/// RGB) instead of ~517 MiB for a 128 px filmstrip thumbnail. EXIF
+/// orientation and the embedded ICC profile are applied exactly like in
+/// [`decode_file`]. Everything else (SVG, PNG, WebP, GIF, BMP, lossless
+/// JPEG and JPEGs whose reduced decode is not applicable) falls back to the
+/// normal full decode. The result may be larger than `min_longest_side`
+/// (callers normally resize it down with `thumbs::generate_thumbnail`); a
+/// source image smaller than `min_longest_side` is returned at its own size.
+pub fn decode_thumbnail_file(
+    path: &Path,
+    min_longest_side: u32,
+) -> Result<DecodedImage, DecodeError> {
+    let bytes = read_file_shared(path).map_err(|err| DecodeError::Io {
+        path: path.to_path_buf(),
+        kind: err.kind(),
+        message: err.to_string(),
+    })?;
+    if looks_like_svg(&bytes) {
+        return vector::decode_svg_bytes(&bytes, path.parent());
+    }
+    if image::guess_format(&bytes).ok() == Some(ImageFormat::Jpeg) {
+        return decode_jpeg_thumbnail(&bytes, min_longest_side);
+    }
+    decode_bytes(&bytes)
+}
+
+/// Decodes a JPEG at a reduced IDCT scale for thumbnails.
+///
+/// Falls back to the full [`decode_bytes`] path when the reduced scale would
+/// not be at least `min_longest_side` (the source is already small), or when
+/// the JPEG cannot be reduced (lossless coding, unknown height, ...).
+fn decode_jpeg_thumbnail(bytes: &[u8], min_longest_side: u32) -> Result<DecodedImage, DecodeError> {
+    let options = DecoderOptions::default()
+        .set_strict_mode(false)
+        .set_max_width(usize::MAX)
+        .set_max_height(usize::MAX)
+        .jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    decoder
+        .decode_headers()
+        .map_err(|err| map_zune_error(err, None, None))?;
+    let Some((width, height)) = decoder.dimensions() else {
+        return decode_bytes(bytes);
+    };
+    let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
+        return decode_bytes(bytes);
+    };
+    validate_dimensions(width, height, Some(ImageFormat::Jpeg))?;
+    let Some(scale) = jpeg_thumbnail_scale(width, height, min_longest_side) else {
+        return decode_bytes(bytes);
+    };
+    // `scaled_dimensions` returns `None` for lossless JPEG or an unknown
+    // height (DNL); both are handled by the regular full decode path.
+    let Some((out_w, out_h)) = decoder.scaled_dimensions(scale) else {
+        return decode_bytes(bytes);
+    };
+    let (Ok(out_w), Ok(out_h)) = (u32::try_from(out_w), u32::try_from(out_h)) else {
+        return decode_bytes(bytes);
+    };
+    validate_dimensions(out_w, out_h, Some(ImageFormat::Jpeg))?;
+    // The final RGBA8 buffer is bounded by the runtime decode budget.
+    check_rgba_allocation(out_w, out_h)?;
+    let Some(rgb_len) = decoder.scaled_output_buffer_size(scale) else {
+        return decode_bytes(bytes);
+    };
+    let decode_budget = crate::memory::decode_alloc_budget();
+    if rgb_len as u64 > decode_budget {
+        return Err(DecodeError::Alloc {
+            width: Some(out_w),
+            height: Some(out_h),
+            required_bytes: Some(rgb_len as u64),
+            limit_bytes: decode_budget,
+        });
+    }
+    let orientation = decoder
+        .exif()
+        .and_then(|exif| Orientation::from_exif_chunk(exif))
+        .unwrap_or(Orientation::NoTransforms);
+    let icc_profile = decoder.icc_profile().filter(|profile| !profile.is_empty());
+    let mut rgb = vec![0u8; rgb_len];
+    decoder
+        .decode_scaled_into(scale, &mut rgb)
+        .map_err(|err| map_zune_error(err, Some(width), Some(height)))?;
+    let mut rgba = Vec::with_capacity(out_w as usize * out_h as usize * 4);
+    for pixel in rgb.as_chunks::<3>().0 {
+        rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+    }
+    let mut decoded = DecodedImage {
+        width: out_w,
+        height: out_h,
+        rgba,
+        opaque: true,
+        icc_profile,
+    };
+    if orientation != Orientation::NoTransforms {
+        let profile = decoded.icc_profile.take();
+        let mut oriented = DynamicImage::ImageRgba8(image_to_rgba_buffer(decoded));
+        oriented.apply_orientation(orientation);
+        let buffer = oriented.into_rgba8();
+        decoded = DecodedImage {
+            width: buffer.width(),
+            height: buffer.height(),
+            rgba: buffer.into_raw(),
+            opaque: true,
+            icc_profile: profile,
+        };
+    }
+    validate_dimensions(decoded.width, decoded.height, Some(ImageFormat::Jpeg))?;
+    crate::color::manage_image(&mut decoded);
+    Ok(decoded)
+}
+
+/// Smallest reduced-IDCT scale whose longest side is at least `target`.
+///
+/// Returns `None` when even the full-size image is smaller than `target` (or
+/// when `target` is 0); the caller then uses the normal full decode.
+fn jpeg_thumbnail_scale(width: u32, height: u32, target: u32) -> Option<zune_jpeg::JpegScale> {
+    use zune_jpeg::JpegScale;
+    const SCALES: [JpegScale; 7] = [
+        JpegScale::Eighth,
+        JpegScale::Quarter,
+        JpegScale::ThreeEighths,
+        JpegScale::Half,
+        JpegScale::FiveEighths,
+        JpegScale::ThreeQuarters,
+        JpegScale::SevenEighths,
+    ];
+    let target = u64::from(target);
+    if target == 0 {
+        return None;
+    }
+    for scale in SCALES {
+        let numerator = scale.numerator() as u64;
+        let denominator = scale.denominator() as u64;
+        let scaled_w = (u64::from(width) * numerator).div_ceil(denominator);
+        let scaled_h = (u64::from(height) * numerator).div_ceil(denominator);
+        if scaled_w.max(scaled_h) >= target {
+            return Some(scale);
+        }
+    }
+    None
+}
+
+/// Translates a zune-jpeg error into a [`DecodeError`].
+fn map_zune_error(
+    err: zune_jpeg::errors::DecodeErrors,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> DecodeError {
+    match err {
+        zune_jpeg::errors::DecodeErrors::LargeDimensions(_) => DecodeError::TooLarge {
+            width,
+            height,
+            max_dimension: MAX_IMAGE_DIMENSION,
+        },
+        other => DecodeError::Image {
+            format: Some(ImageFormat::Jpeg),
+            message: other.to_string(),
+        },
+    }
 }
 
 /// Reads and decodes the image file at `path` into a full [`ImageAsset`].
@@ -961,6 +1134,7 @@ pub fn decode_bytes(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
 
     // The final RGBA8 buffer must fit in the decode budget. Checked before the
     // decoder allocates anything (BMP/WebP ignore `Limits::max_alloc`).
+    let decode_budget = crate::memory::decode_alloc_budget();
     check_rgba_allocation(width, height)?;
 
     // The decoder's native output buffer must fit as well. This matters for
@@ -968,12 +1142,12 @@ pub fn decode_bytes(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
     // final RGBA8 buffer is only 4; `decoder_to_vec` would otherwise allocate it
     // without consulting `max_alloc` for BMP/WebP.
     let decoded_bytes = decoder.total_bytes();
-    if decoded_bytes > MAX_DECODE_ALLOC_BYTES {
+    if decoded_bytes > decode_budget {
         return Err(DecodeError::Alloc {
             width: Some(width),
             height: Some(height),
             required_bytes: Some(decoded_bytes),
-            limit_bytes: MAX_DECODE_ALLOC_BYTES,
+            limit_bytes: decode_budget,
         });
     }
 
@@ -1017,7 +1191,7 @@ pub fn decode_bytes(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
         width: Some(out_width),
         height: Some(out_height),
         required_bytes: Some(expected_bytes),
-        limit_bytes: MAX_DECODE_ALLOC_BYTES,
+        limit_bytes: crate::memory::decode_alloc_budget(),
     })?;
     let raw = rgba.into_raw();
     if raw.len() != expected_len {
@@ -1094,7 +1268,7 @@ fn decode_limits() -> Limits {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
     limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    limits.max_alloc = Some(crate::memory::decode_alloc_budget());
     limits
 }
 
@@ -1154,9 +1328,11 @@ fn validate_dimensions(
     Ok(())
 }
 
-/// Checks that the final RGBA8 buffer for `width` x `height` fits in
-/// [`MAX_DECODE_ALLOC_BYTES`] and returns its exact byte length.
+/// Checks that the final RGBA8 buffer for `width` x `height` fits in the
+/// runtime decode budget (see [`crate::memory::decode_alloc_budget`]) and
+/// returns its exact byte length.
 fn check_rgba_allocation(width: u32, height: u32) -> Result<u64, DecodeError> {
+    let limit = crate::memory::decode_alloc_budget();
     let Some(bytes) = u64::from(width)
         .checked_mul(u64::from(height))
         .and_then(|pixels| pixels.checked_mul(4))
@@ -1165,15 +1341,15 @@ fn check_rgba_allocation(width: u32, height: u32) -> Result<u64, DecodeError> {
             width: Some(width),
             height: Some(height),
             required_bytes: None,
-            limit_bytes: MAX_DECODE_ALLOC_BYTES,
+            limit_bytes: limit,
         });
     };
-    if bytes > MAX_DECODE_ALLOC_BYTES {
+    if bytes > limit {
         return Err(DecodeError::Alloc {
             width: Some(width),
             height: Some(height),
             required_bytes: Some(bytes),
-            limit_bytes: MAX_DECODE_ALLOC_BYTES,
+            limit_bytes: limit,
         });
     }
     Ok(bytes)
@@ -1208,7 +1384,7 @@ fn map_image_error(err: ImageError, probe: Probe<'_>, dims: Option<(u32, u32)>) 
                     width,
                     height,
                     required_bytes: None,
-                    limit_bytes: MAX_DECODE_ALLOC_BYTES,
+                    limit_bytes: crate::memory::decode_alloc_budget(),
                 }
             }
             _ => DecodeError::Image {

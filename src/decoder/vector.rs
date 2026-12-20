@@ -8,15 +8,15 @@
 //!
 //! Rasterisation resolution: the SVG's intrinsic size is used (CSS px, 96 DPI)
 //! with a minimum longest side of [`MIN_BASE_SIDE`] px so that moderate zoom
-//! stays crisp. Everything is still bounded by [`MAX_IMAGE_DIMENSION`] and
-//! [`MAX_DECODE_ALLOC_BYTES`]; deeper zoom shows the cached raster scaled up
+//! stays crisp. Everything is still bounded by [`MAX_IMAGE_DIMENSION`] and the
+//! runtime decode budget ([`crate::memory::decode_alloc_budget`]); deeper zoom
+//! shows the cached raster scaled up
 //! (dynamic re-rasterisation per zoom level is a documented M5b limitation).
 
 use std::path::Path;
 
 use super::{
-    DecodeError, DecodedImage, MAX_DECODE_ALLOC_BYTES, MAX_IMAGE_DIMENSION, check_rgba_allocation,
-    validate_dimensions,
+    DecodeError, DecodedImage, MAX_IMAGE_DIMENSION, check_rgba_allocation, validate_dimensions,
 };
 
 /// Longest side (px) of the cached raster for small SVG documents.
@@ -144,7 +144,7 @@ pub fn raster_size(width: f32, height: f32) -> Result<(u32, u32, f32), DecodeErr
     validate_dimensions(out_w, out_h, None)?;
     check_rgba_allocation(out_w, out_h)?;
     // The final RGBA buffer must fit the memory budget (checked above).
-    debug_assert!(u64::from(out_w) * u64::from(out_h) * 4 <= MAX_DECODE_ALLOC_BYTES);
+    debug_assert!(u64::from(out_w) * u64::from(out_h) * 4 <= crate::memory::decode_alloc_budget());
     Ok((out_w, out_h, scale))
 }
 
@@ -199,7 +199,7 @@ pub fn decode_svg_bytes(
             width: Some(out_w),
             height: Some(out_h),
             required_bytes: Some(u64::from(out_w) * u64::from(out_h) * 4),
-            limit_bytes: MAX_DECODE_ALLOC_BYTES,
+            limit_bytes: crate::memory::decode_alloc_budget(),
         })?;
     // The tree's own size is in CSS px; scale it to the raster size. When the
     // target size was clamped by the dimension limit, `scale` already accounts

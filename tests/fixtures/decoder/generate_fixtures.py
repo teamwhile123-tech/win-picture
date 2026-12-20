@@ -70,11 +70,12 @@ def build_pngs():
     # --- one pixel past MAX_IMAGE_DIMENSION ---
     save(Image.new("RGB", (33000, 1), (255, 255, 255)), "too_wide.png", format="PNG", optimize=False)
 
-    # --- valid 16-bit RGBA PNG whose *decoder output* exceeds MAX_DECODE_ALLOC_BYTES ---
-    # 8200 x 8200 x 8 bytes (RGBA16) = 537_920_000 > 512 MiB, while the final RGBA8
-    # buffer would only be 268_960_000 bytes. Built by streaming zero rows so that
-    # generation itself stays cheap.
-    width = height = 8200
+    # --- valid 16-bit RGBA PNG whose *decoder output* exceeds the 2 GiB decode
+    # budget cap (MAX_DECODE_BUDGET_BYTES) ---
+    # 16400 x 16400 x 8 bytes (RGBA16) = 2_151_680_000 > 2 GiB, while the final
+    # RGBA8 buffer would only be 1_075_840_000 bytes. Built by streaming zero rows
+    # so that generation itself stays cheap.
+    width = height = 16400
     row = b"\x00" + b"\x00" * (width * 8)  # filter byte + RGBA16 pixels
     comp = zlib.compressobj(9)
     idat = bytearray()
@@ -100,11 +101,12 @@ def build_bmps():
     # Boundary: 1 px wide, 33000 px tall (> 32768).
     save(Image.new("RGB", (1, 33000), (255, 255, 255)), "too_tall.bmp", format="BMP")
 
-    # Header-only 24-bit BMP claiming 12000 x 12000 px. RGB would be 432_000_000
-    # bytes (under the limit) but the RGBA output is 576_000_000 bytes (> 512 MiB),
-    # so the decoder must reject on size without ever touching pixel data (none
-    # exists, which is the point: rejection has to happen before decoding).
-    w = h = 12000
+    # Header-only 24-bit BMP claiming 24000 x 24000 px. RGB would be
+    # 1_728_000_000 bytes (under the 2 GiB cap) but the RGBA output is
+    # 2_304_000_000 bytes (> 2 GiB), so the decoder must reject on size without
+    # ever touching pixel data (none exists, which is the point: rejection has
+    # to happen before decoding).
+    w = h = 24000
     file_header = struct.pack("<2sIHHI", b"BM", 54, 0, 0, 54)
     info_header = struct.pack("<IiiHHIIiiII", 40, w, h, 1, 24, 0, 0, 0, 0, 0, 0)
     path = OUT / "over_alloc_rgba.bmp"
@@ -142,6 +144,35 @@ def build_jpegs():
     im.paste(Image.new("RGB", (8, 8), (255, 0, 0)), (0, 0))
     save(im, "photo.jpg", format="JPEG", quality=85)
 
+    # --- 320x160 JPEG quadrants for the reduced-IDCT thumbnail path (M5c) ---
+    # With a 128 px target, 1/2 scale (160x80) is the smallest reduced scale
+    # that still reaches 128 px on the longest side.
+    def quadrants(width, height):
+        im = Image.new("RGB", (width, height))
+        px = im.load()
+        for y in range(height):
+            for x in range(width):
+                if y < height // 2:
+                    px[x, y] = (255, 0, 0) if x < width // 2 else (0, 255, 0)
+                else:
+                    px[x, y] = (0, 0, 255) if x < width // 2 else (255, 255, 255)
+        return im
+
+    save(quadrants(320, 160), "thumb_quadrants.jpg", format="JPEG", quality=95, subsampling=0)
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    save(quadrants(320, 160), "thumb_orient6.jpg", format="JPEG", quality=95,
+         subsampling=0, exif=exif)
+    p3 = (OUT.parent / "color" / "display_p3.icc").read_bytes()
+    # Same P3 test colours as tests/fixtures/color/icc_p3.*: TL (200,100,50),
+    # TR (180,120,60), BL (128,128,128), BR (30,200,90).
+    p3_im = Image.new("RGB", (320, 160))
+    p3_im.paste(Image.new("RGB", (160, 80), (200, 100, 50)), (0, 0))
+    p3_im.paste(Image.new("RGB", (160, 80), (180, 120, 60)), (160, 0))
+    p3_im.paste(Image.new("RGB", (160, 80), (128, 128, 128)), (0, 80))
+    p3_im.paste(Image.new("RGB", (160, 80), (30, 200, 90)), (160, 80))
+    save(p3_im, "thumb_p3.jpg", format="JPEG", quality=95,
+         subsampling=0, icc_profile=p3)
 
 # --------------------------------------------------------------------------- #
 # WebP fixtures

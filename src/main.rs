@@ -10,6 +10,7 @@ mod exif;
 mod fs;
 mod histogram;
 mod i18n;
+mod memory;
 mod ops;
 mod platform;
 mod render;

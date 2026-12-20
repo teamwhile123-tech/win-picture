@@ -2,7 +2,15 @@
 
 WinPic 是一个基于 Rust 的 Windows 原生图片查看器：`winit` 事件循环 + `wgpu`（DirectX 12）画布 + 轻量 `egui` 占位/提示界面。设计文档见 [docs/DESIGN.md](docs/DESIGN.md)。
 
-当前进度：**M0 骨架、M1 极速画布、M2 目录预读与动图、M3 悬浮 HUD 与视图变换、M4 Windows 深度集成、M5a 胶片条 / EXIF / 直方图、M5b 结构拆分 / Tile Pyramid / ICC / SVG 已完成**。
+当前进度：**M0 骨架、M1 极速画布、M2 目录预读与动图、M3 悬浮 HUD 与视图变换、M4 Windows 深度集成、M5a 胶片条 / EXIF / 直方图、M5b 结构拆分 / Tile Pyramid / ICC / SVG、M5c 大图解码内存预算修复已完成**。
+
+## M5c 能力
+
+- **按物理内存自适应的解码预算**：不再使用固定的 512 MiB 上限。`src/memory.rs` 在启动时通过 `GlobalMemoryStatusEx` 读取一次物理内存，取 `min(总内存, 2 × 可用内存) / 8`，限制在 **512 MiB – 2 GiB** 之间作为单缓冲区解码预算（解码器原生输出缓冲与最终 RGBA8 缓冲都受它约束）；`image` 的 `Limits::max_alloc`、解码前的尺寸检查、SVG 光栅化与 `DecodeError::Alloc.limit_bytes` 全部改用该运行时预算。16 GiB 内存、8 GiB 可用及以上的机器得到 2 GiB 上限；8 GiB 内存、6 GiB 可用得到 1 GiB；内存很小或无法查询时退回 512 MiB。
+- **缓存容量与解码线程跟随内存**：解码资源池的 LRU 默认容量改为 **2 × 解码预算**，且不超过可用内存的一半、不低于解码预算（64 GiB / 36 GiB 可用 → 解码 2 GiB、缓存 4 GiB；8 GiB / 6 GiB 可用 → 1 GiB / 2 GiB；未知内存 → 512 MiB / 1 GiB）。解码 worker 仍取 `min(核数-1, 4)`（至少 2），但按每线程 `3 × 预算` 估算可用内存后限制在 `1..=该默认值`，避免几张大图并发解码耗尽内存。信息面板的缓存行自动显示新的动态容量。
+- **错误文案说明“17 MB 文件为何要 517 MiB”**：`DecodeError::Alloc` 现在写明是**解码后 RGBA8 内存**（并给出 MiB 近似），同时指出压缩文件可以小得多，例如 `image 14256x9504 needs 541956096 bytes (516.8 MiB) of RGBA8 memory to decode; the compressed file can be much smaller. This exceeds the current decode memory budget of ...`。用户反馈的 14256×9504 JPEG 文件仅约 17 MB，但解码为 RGBA8 需要 `14256 × 9504 × 4 = 541,956,096` 字节（约 516.8 MiB），旧固定上限必然拒绝；在本机（64 GiB 内存）新预算为 2 GiB，可直接打开。
+- **缩略图使用 JPEG 降采样解码**：胶片条缩略图改用 `zune-jpeg` 的 reduced-IDCT（`decode_thumbnail_file`）：按目标最长边（128 px）选择最小的 1/8 步进缩放（1/8、1/4、3/8、1/2、5/8、3/4、7/8），在解码阶段直接输出小尺寸 RGB，再按 EXIF 方向旋转并应用 ICC 转换。14256×9504 的缩略图从约 517 MiB 全解码降为约 6 MiB（1/8 缩放，1782×1188 RGB），在低内存机器上也不会因全解码失败；非 JPEG、小图、无损 JPEG 与无法降采样的情况回退到原有全解码路径。
+- **M5c 已知限制**：预算在进程启动时计算一次并缓存，运行期间不随可用内存变化；低于 512 MiB 预算下限的机器（或 8 GiB 内存但可用不足 4 GiB）仍可能打不开 516.8 MiB 的单张图；缩略图降采样仅针对 JPEG，PNG/WebP/GIF/BMP/SVG 缩略图仍走全解码；1:1 显示仍需要完整 RGBA8 帧（受预算约束）。
 
 ## M5b 能力
 
@@ -10,15 +18,15 @@ WinPic 是一个基于 Rust 的 Windows 原生图片查看器：`winit` 事件�
 - **Tile Pyramid 分块渲染**：任一边超过 2048 px 的图片按 2048×2048 切片上传（`TILE_SIZE = 2048`，普通图片仍是单纹理单次绘制）；每块有独立纹理、mip 链、bind group 与 uniform。shader 增加 `source_size / tile_origin / tile_size / tile_texels / texel_scale`，按源坐标裁剪到所属 tile，因此旋转/翻转/1:1 `textureLoad`/mip 采样在所有分块上保持与单纹理一致；`draw` 只提交与视口相交的 tile（旋转/翻转后的四角包围盒判定），平移/缩放不重传。动画帧更新按 tile 原地重传。
 - **相机最小缩放适配**：`Camera2D::min_zoom()` 取 `min(1%, fit_zoom)`，超长图（如 1,000,000 px 宽，Fit ≈ 0.1%）可以完整 Fit，而不是被钳在 1%；普通图片仍保持 1%–6400%。
 - **ICC 色彩管理**：解码器从 PNG `iCCP`、JPEG `APP2 ICC_PROFILE`、WebP `ICCP`、GIF 应用扩展读取原始 ICC Profile（`image` crate 的 `icc_profile`），由纯 Rust 的 `qcms 0.3.0` 在解码后、进入缓存前把非 sRGB 配置转换到 sRGB（直通 Alpha 保留，不透明度标志不变）；无配置或 sRGB 配置不改动像素；解析失败/不支持的配置保持原始像素并写 trace。`config.toml` 新增 `color_management = true|false`（默认 `true`），设为 `false` 时显示原始像素值。直方图、缩略图、剪贴板、壁纸都基于转换后的 sRGB 像素。
-- **SVG 支持（M5b 新增格式）**：按内容嗅探（跳过 BOM/XML 声明/注释/DOCTYPE 后根元素为 `<svg`），由纯 Rust 的 `resvg 0.51`（`usvg` + `tiny-skia`）在解码时按固有尺寸光栅化为直通 Alpha 的 RGBA8：最长边不足 1024 px 放大到 1024，超过 8192 则缩到 8192，并受 32768 px / 512 MiB 解码上限约束；文本使用系统字体，相对路径的 `<image href>` 以 SVG 所在目录解析（`decode_file`/`decode_asset_file`），内存字节（`decode_bytes`）不解析外部资源。SVG 与普通图片共用缓存、胶片条、EXIF（无）、直方图、ICC 与分块渲染路径；坏 SVG 显示错误占位页。目录扫描、文件关联、打开对话框与占位页文案均已加入 `svg`。
+- **SVG 支持（M5b 新增格式）**：按内容嗅探（跳过 BOM/XML 声明/注释/DOCTYPE 后根元素为 `<svg`），由纯 Rust 的 `resvg 0.51`（`usvg` + `tiny-skia`）在解码时按固有尺寸光栅化为直通 Alpha 的 RGBA8：最长边不足 1024 px 放大到 1024，超过 8192 则缩到 8192，并受 32768 px 单边上限与运行时解码预算约束；文本使用系统字体，相对路径的 `<image href>` 以 SVG 所在目录解析（`decode_file`/`decode_asset_file`），内存字节（`decode_bytes`）不解析外部资源。SVG 与普通图片共用缓存、胶片条、EXIF（无）、直方图、ICC 与分块渲染路径；坏 SVG 显示错误占位页。目录扫描、文件关联、打开对话框与占位页文案均已加入 `svg`。
 - **M5a 审查修正（P2/P3）**：① 胶片条滚动后可见范围变化时立即同步缩略图请求并请求重绘（不等下一次输入）；② GPU 缩略图纹理上限 256 张（LRU，保护当前项 ±12 与胶片条可见范围，超出时释放最旧纹理并置空，CPU 缩略图缓存保留以便重新上传；`evict_thumb_indices` 为纯函数并有 3 项测试）；③ EXIF 先用共享零占用读取器嗅探前 16 字节，GIF/BMP 直接返回空摘要；ASCII 字段统一裁剪空白与 NUL；曝光时间拒绝 0、负数与非有限值；④ 壁纸 A/B 文件跨进程初值改为比较修改时间：都存在选较旧者、只存在一个选缺失槽位、都不存在选 0（`wallpaper_start_slot` 有测试），避免新进程覆盖上一进程刚设置的壁纸路径。
-- **M5b 审查修正**：① 单帧 GIF / 单帧动画 WebP 在提前返回 `ImageAsset::Static` 之前应用 ICC 转换（此前会跳过色彩管理）；② `looks_like_srgb` 的 `mluc` 标签改为带长度校验的 `decode_mluc`（记录头/偏移/长度均检查，4–7 字节的畸形标签不再 panic，新增截断与越界测试）；③ SVG 的系统字体库改为进程级 `OnceLock<FontdbResolver>` 复用，避免每次解码（含缩略图线程）重复扫描 `C:\Windows\Fonts`；④ 分块渲染的 `update_uniforms` 只更新与视口相交的 tile（与 `draw` 使用同一剔除谓词），超大图高倍率下减少无用 uniform 写入；⑤ SVG 尺寸校验的错误不再误标为 PNG（`validate_dimensions` 的格式改为可选）；⑥ 清理 `overlays.rs` 重复的文档注释。
+- **M5b 审查修正**：① 单帧 GIF / 单帧动画 WebP 在提前返回 `ImageAsset::Static` 之前应用 ICC 转换（此前会跳过色彩管理）；② `looks_like_srgb` 的 `mluc` 标签改为带长度校验的 `decode_mluc`（记录头/偏移/长度均检查，4–7 字节的畸形标签不再 panic，新增截断与越界测试）；③ SVG 的系统字体库改为进程级 `OnceLock<FontdbResolver>` 复用，避免每次解码（含缩略图线程）重复扫描 `C:\Windows\Fonts`；④ 分块渲染的 `update_uniforms` 只更新与视口相交的 tile（与 `draw` 使用同一剔除谓词），超大图高倍率下减少无用 uniform 写入；⑤ SVG 尺寸校验的错误不再误标为 PNG（`validate_dimensions` 的格式改为可选）；⑥ 清理 `overlays.rs` 重复的文档注释；⑦ 占位页（拖放/扫描/空目录/坏图）不再用 `CentralPanel`，改为 `Order::Background` + `interactable(false)` 的 `egui::Area`（新模块 `src/ui/placeholder.rs`），根 `Ui` 的可用矩形不再被吃空，`is_pointer_over_egui()` 恢复为只在 HUD/胶片条/信息面板/Toast 上为真，占位页与坏图页上的右键菜单、鼠标侧键 Back/Forward 恢复透传。
 - **格式扩展评估**：AVIF 与 JPEG XL 本轮未引入。`image` 的 `avif` 特性只提供 `ravif` 编码，解码需 `dav1d`/`libavif` 的 C 工具链（本机无 nasm/cmake 保证，且会引入非 Rust 构建依赖）；`jpegxl-rs` 为 GPL-3.0-or-later 且需构建 C++ libjxl；纯 Rust 的 `jxl-oxide`（MIT/Apache）与 `rav1d` 虽可行，但依赖树与二进制体积显著增加，留待后续专项评估。SVG 采用 `resvg`，已在进程内实现并验证；未引入任何 COM/WIC 磁盘路径。
 
 
 ## M5a 能力
 
-- **缩略图胶片条**：`T` 键、HUD 的 `T` 按钮或右键菜单“缩略图胶片条 (T)”开关底部居中的横向胶片条；每个目录条目一格（当前项高亮描边、悬停高亮与文件名提示、未生成时占位、坏图显示 `!`）。缩略图由独立的后台线程 `winpic-thumbs` 按优先级（当前 → 左右邻 → 胶片条可见范围）解码并缩放（Lanczos3、最长边 128 px、不放大），以 RGBA 字节计费的 64 MiB LRU 缓存 + 失败负缓存；仅解码首帧、不调用 Shell/COM 缩略图 Handler，主线程只做纹理上传。
+- **缩略图胶片条**：`T` 键、HUD 的 `T` 按钮或右键菜单“缩略图胶片条 (T)”开关底部居中的横向胶片条；每个目录条目一格（当前项高亮描边、悬停高亮与文件名提示、未生成时占位、坏图显示 `!`）。缩略图由独立的后台线程 `winpic-thumbs` 按优先级（当前 → 左右邻 → 胶片条可见范围）解码并缩放（JPEG 走 reduced-IDCT 降采样、其余格式全解码后 Lanczos3 缩放，最长边 128 px、不放大），以 RGBA 字节计费的 64 MiB LRU 缓存 + 失败负缓存；仅解码首帧、不调用 Shell/COM 缩略图 Handler，主线程只做纹理上传。
 - **胶片条交互**：鼠标滚轮在胶片条上横向滚动（不缩放/不切图/不穿透到画布），当前图片变化时自动居中（用户手动滚动后保持位置，直到当前项再次变化）；点击缩略图跳转（重置自动跳过计数，标题/索引同步）；胶片条上的左键、右键、侧键、滚轮均不穿透到画布。`T` 关闭时释放 GPU 纹理、清空预取窗口，缓存保留以便瞬时重开。
 - **EXIF 信息行**：信息面板在基础信息后追加相机（Make + Model）、镜头、快门（`1/N s` 或 `x.x s`）、光圈（`f/x.x`）、ISO、焦距（`N mm`）、拍摄时间（有则显示）；由 `kamadak-exif` 在后台线程读取，无 EXIF 或读取失败不显示任何 EXIF 行。EXIF 标签为 SHORT/LONG 成对整数时同样可解析（兼容 Pillow 写出的夹具）。
 - **直方图**：信息面板底部绘制 RGB + 亮度（Rec.601，`(299R+587G+114B+500)/1000` 取整）四条曲线，四通道共用同一峰值比例；`alpha == 0` 的像素跳过；空图显示占位横线。与 EXIF 一样在后台线程按 `(路径, 帧)` 计算并带序号丢弃过期结果，大图打开面板不阻塞 UI；动画播放期间保持上一帧直方图，暂停/逐帧后更新。
@@ -51,13 +59,13 @@ WinPic 是一个基于 Rust 的 Windows 原生图片查看器：`winit` 事件�
 
 - **目录浏览**：命令行/拖放传入文件夹即可打开；传入单个文件时先立即显示该文件，同时后台扫描父目录并挂载同目录图片。目录内只列出受支持的扩展名（jpg/jpeg/png/webp/gif/bmp/svg，大小写不敏感），使用 Windows `StrCmpLogicalW` 自然排序（`img2` 在 `img10` 之前，与资源管理器一致）。
 - **异步扫描**：扫描与目录监听都在后台线程完成，不阻塞窗口与首图显示。
-- **有界解码池与预读**：固定 2–4 个解码 worker（默认 `min(核数-1, 4)`，至少 2），按 `N, N+1, N-1, N+2, N-2`（预读半径 2）预读相邻图片；解码结果按 RGBA 字节数进入 512 MiB 上限的 LRU 缓存。切到已预读的图片直接命中缓存，不重新解码；解码失败按路径做负缓存，避免反复重试。
+- **有界解码池与预读**：1–4 个解码 worker（默认 `min(核数-1, 4)` 且至少 2，M5c 起再按可用内存限制，见上），按 `N, N+1, N-1, N+2, N-2`（预读半径 2）预读相邻图片；解码结果按 RGBA 字节数进入 LRU 缓存（M5c 起默认容量为 2 × 解码预算、1 GiB–4 GiB，旧版固定 512 MiB）。切到已预读的图片直接命中缓存，不重新解码；解码失败按路径做负缓存，避免反复重试。
 - **切图与容错**：`←`/`→`、`A`/`D`、鼠标侧键、`Home`/`End` 切换；打开文件夹时若开头若干文件损坏，自动跳过直到找到第一张可解码的图片；坏图显示错误占位页，其余导航不受影响。窗口标题显示 `文件名 (i/n)`。
 - **动图播放**：GIF 与动态 WebP 解码全部帧（完整合成到画布、RGBA8、WebP 逐帧应用 EXIF 方向），按帧延迟自动播放；`Space` 暂停/继续，`.` / `,` 暂停并逐帧前进/后退（循环回绕）；有限循环播放完停在最后一帧。零延迟帧按 100 ms 显示。GIF 读取 `NETSCAPE2.0`/`ANIMEXTS1.0` 循环次数；**没有循环扩展或扩展畸形（块头 / 标识不符）的 GIF 只播放一次**，与常见查看器一致；WebP 的“总播放次数”换算为“首次之后的额外轮数”。
 - **低功耗动画时钟**：动画播放使用 `ControlFlow::WaitUntil(下一帧时间)`，每帧只唤醒一次；静止图片、暂停的动图、最小化/被遮挡的窗口使用纯 `Wait`（无定时唤醒、空闲 CPU 为 0）。窗口恢复可见时从当前帧重新计时，不补帧、不跳帧。
 - **目录监听刷新**：使用 `notify` 监听当前目录，150 ms 去抖后后台重扫；当前文件仍存在时保持正在显示的文件（只更新索引与标题，不重启动画），当前文件被删除/重命名时切到相邻位置，目录变空时显示空目录占位页。
 - **拖放**：拖入图片文件打开该文件并挂载父目录；拖入文件夹打开该目录。
-- **上限与保护**：单个源文件读取上限 512 MiB（元数据预检 + 实际读取封顶，超限报 `FileTooLarge`）；单张图片单边 ≤ 32768 px、解码缓冲区 ≤ 512 MiB；动画最多 600 帧且所有帧 RGBA 合计 ≤ 256 MiB，超限在收集过程中即报错，不会先全量展开。
+- **上限与保护**：单个源文件读取上限 512 MiB（元数据预检 + 实际读取封顶，超限报 `FileTooLarge`）；单张图片单边 ≤ 32768 px、单缓冲区解码预算按物理内存动态取 512 MiB–2 GiB（M5c，旧版固定 512 MiB）；动画最多 600 帧且所有帧 RGBA 合计 ≤ 256 MiB，超限在收集过程中即报错，不会先全量展开。
 
 ## M1 能力
 
@@ -153,7 +161,8 @@ cargo build --release --offline
 
 ## 架构（M5b）
 
-- `src/app/`：`mod.rs`（状态、类型、`ApplicationHandler`、窗口/输入/渲染、`wallpaper_start_slot`）、`directory.rs`（16 个方法：打开目标/文件/目录、扫描与重扫、导航、播放、资源应用、缩略图事件）、`actions.rs`（17 个方法：剪贴板、删除、壁纸、定位、置顶、信息/胶片条开关、右键菜单、文件关联、打开配置）、`overlays.rs`（13 个方法 + 纯函数 `evict_thumb_indices`：HUD/胶片条/信息面板组装、缩略图纹理同步与上限、EXIF/直方图请求）；各子模块 `use super::*`，方法为 `pub(super)`。
+- `src/ui/placeholder.rs`：占位页（初始拖放、扫描中、空目录、坏图）在 `Order::Background` 的 `interactable(false)` `Area` 中绘制，不占用根 `Ui` 可用矩形；`PlaceholderState` 携带全部显示状态；3 项测试（含“CentralPanel 会吃空根 Ui”的根因回归）。
+- `src/app/`：`mod.rs`（状态、类型、`ApplicationHandler`、窗口/输入/渲染、`wallpaper_start_slot`、`draw_placeholder_ui` 组装 `PlaceholderState`）、`directory.rs`（16 个方法：打开目标/文件/目录、扫描与重扫、导航、播放、资源应用、缩略图事件）、`actions.rs`（17 个方法：剪贴板、删除、壁纸、定位、置顶、信息/胶片条开关、右键菜单、文件关联、打开配置）、`overlays.rs`（13 个方法 + 纯函数 `evict_thumb_indices`：HUD/胶片条/信息面板组装、缩略图纹理同步与上限、EXIF/直方图请求）；各子模块 `use super::*`，方法为 `pub(super)`。
 - `src/render/image_pipeline.rs` + `checkerboard.wgsl`：`GpuImage` 由单纹理改为 `tiles: Vec<GpuTile>`；`TILE_SIZE = 2048`；`tile_grid` / `tile_rects` 划分、`tile_pixels` 裁剪并仅对透明图预乘、`tile_intersects_viewport` 视口剔除（四角经视图变换映射后与视口求交）；uniform 扩展为 96 字节（`source_size / tile_origin / tile_size / tile_texels / texel_scale`）；`update` 逐 tile 重传动画帧；`ImageUploadError` 移除 `TextureTooLarge`。9 项测试（含 `tile_grid`、小设备上限、像素裁剪、旋转后的视口包围盒）。
 - `src/camera.rs`：`fit_zoom()` 钳制到 `[min_zoom(), MAX_ZOOM]`；`min_zoom()` = `min(MIN_ZOOM, fit)`（fit 不可计算时回退 1%）；`zoom_at` / 动画目标 / 不变量断言使用动态下界；38 项测试（含 1,000,000 px 超长图 Fit 与普通图仍为 1%）。
 - `src/color.rs`：`IccOutcome`、`looks_like_srgb`（解析 `desc` 标签的 ASCII / `mluc` UTF-16 描述，sRGB 配置直接跳过转换）、`convert_to_srgb`、`manage_image`（单帧，消费 profile）、`manage_frames`（动图，复用同一 transform）、进程级开关 `set_enabled`；4 项测试 + `tests/fixtures/color/`（`display_p3.icc`、`srgb.icc`、P3/sRGB 的 PNG/JPEG/RGBA 夹具）。
@@ -235,14 +244,14 @@ M2 实测（release，同一台机器）：
 
 ## 验证
 
-- `cargo test --offline`：340 项单元测试全部通过（decoder 61（tests 55 + vector 6）、cache 47（lru 14 + pool 33）、fs 34（natural 7 + scanner 8 + watcher 19）、camera 38、session 16、render 9、exif 8、histogram 5、color 5、thumbs 16、ui 29（hud 13 + toast 6 + info 5 + filmstrip 5）、config 35、ops 6、platform 27（assoc 11 + shell 10 + single_instance 6）、app 4（wallpaper 1 + overlays 3））。覆盖五格式 + SVG 解码、EXIF 1–8 方向、GIF/WebP 全帧与循环语义、动画帧/字节上限、源文件读取上限、LRU 与解码池、自然排序、去抖监听、目录重扫、播放时钟、相机与动态最小缩放、分块划分与视口剔除、ICC P3→sRGB 转换（与 Pillow/lcms 对照）、缩略图纹理淘汰、壁纸槽位、HUD 状态机等。
+- `cargo test --offline`：356 项单元测试全部通过（decoder 69（tests 63 + vector 6）、cache 47（lru 14 + pool 33）、fs 34（natural 7 + scanner 8 + watcher 19）、camera 38、session 16、render 9、exif 8、histogram 5、color 5、thumbs 16、memory 5、ui 32（hud 13 + toast 6 + info 5 + filmstrip 5 + placeholder 3）、config 35、ops 6、platform 27（assoc 11 + shell 10 + single_instance 6）、app 4（wallpaper 1 + overlays 3））。覆盖五格式 + SVG 解码、EXIF 1–8 方向、GIF/WebP 全帧与循环语义、动画帧/字节上限、源文件读取上限、按内存自适应的解码/缓存预算、JPEG reduced-IDCT 缩略图（方向/ICC/回退）、LRU 与解码池、自然排序、去抖监听、目录重扫、播放时钟、相机与动态最小缩放、分块划分与视口剔除、ICC P3→sRGB 转换（与 Pillow/lcms 对照）、缩略图纹理淘汰、壁纸槽位、HUD 状态机等。
 - `cargo clippy --offline --all-targets -- -D warnings`：通过，无警告。
 - `cargo fmt --all -- --check`：通过。
 - M2 实机验证（release，`WINPIC_TRACE`）：命令行打开文件夹与单文件、自然排序（实测标题序列：`anim_2play.webp, anim_3f.gif, img1, img2, IMG3, img4_broken, img5, img10, img11, img20, still`，`img2` 在 `img10` 前、大小写不敏感）、左右键/`Home`/`End`/侧键、坏图跳过与错误页、空目录页、全坏目录、`Space`/`.`/`,`、有限循环停止、目录增删实时刷新（当前文件保持、标题索引更新）、最小化暂停与恢复、M1 滚轮/拖拽/双击/`0`/`1` 回归。
 - M3 实机验证（release，`WINPIC_TRACE`）：`R`/`L`/`H`/`V` 四方向与组合变换（用四象限 + 十字标记的测试图核对方向：R90 / R180 / R270 / R270+H-Flip 均与定义一致）；Fit 与 1:1 下旋转后的像素对齐与居中；变换后滚轮/拖拽/双击/`0`/`1` 的锚点与边界；HUD 淡入、1.5 s 自动淡出、悬停保持、淡出后进程 CPU 时间增量 0 ms；HUD 顶部 / 底部胶囊上的点击与滚轮不穿透到画布（trace 中无 wheel/drag 记录）；底部按钮（下一张 / 放大 / R 等）生效；点击 HUD 后 `R` 等快捷键仍有效；`F11` 进入全屏（2560×1440 无边框）、`Esc` 先退全屏且进程存活、再按 `Esc` 关闭；中英文（`WINPIC_LANG=en`）与深浅色（`WINPIC_THEME=light`）布局；动图帧指示与播放/暂停按钮；最小窗口宽度 420 pt 下胶囊不溢出；空目录页 / 坏图页不显示 HUD。
 - 开发期用独立的 offscreen GPU 校验程序验证了：1:1 像素精确、透明像素棋盘格与半透明混合、2× 最近邻、缩小 mip 采样、超限/尺寸不匹配错误（该临时程序未入库）。
-- 实机截图见 [docs/screenshots](docs/screenshots)：4K/8K Fit、8K 宽图、透明 PNG 的 Fit/1:1、空闲占位页与错误提示页；M2 新增目录浏览、动图播放/步进、坏图页、空目录页；M3 新增 HUD（显示 / 隐身 / 英文 / 浅色）、旋转 90/180/270、翻转、1:1 旋转、全屏、动图帧指示；M4 新增信息面板（中/英文、浅色）、右键菜单、打开对话框、剪贴板 Toast、共享冲突提示、透明 PNG 预乘 Alpha、420 pt 窄窗口；M5a 新增胶片条/滚动/信息面板 EXIF+直方图/英文浅色/420 pt 窄窗；M5b 新增超大图分块（Fit/1:1/旋转 Fit）、SVG 渲染、Display P3→sRGB 转换（`m5b-tile-fit.png`、`m5b-tile-1to1.png`、`m5b-tile-rot270-fit.png`、`m5b-svg.png`、`m5b-icc-p3.png`）。
-- M5b 实机验证（release，`WINPIC_TRACE`，本机 RTX 4060 Ti / Windows 125% DPI，`target\testdata\m5b_tiles\wide_20000x1500.png` 与 `target\testdata\m5b_folder` 30 张含 EXIF、动图、透明 PNG、P3/sRGB ICC 图片、SVG 与坏 SVG）：20000×1500 PNG 在 20000 > 16384 的情况下正常打开，trace 记录 `tile pyramid: 20000x1500 uploaded as 10 tiles`（解码 0.0 ms、上传 57.4 ms），Fit 下整条 10 块无缝显示（7%），`1` 进入 1:1 后跨块区域像素正确，`R` 旋转到 270° 后各块位置正确、`0` 回到旋转后 Fit（4%），全程无 `TextureTooLarge`；Display P3 PNG（400×200 四象限）实机 350% 下屏幕采样值为 `(216,93,24) / (192,117,40) / (129,129,129) / (0,205,72)`，与 Pillow/lcms 的 sRGB 参考值逐项一致，trace 记录 `icc: converted 400x200 from embedded profile to sRGB`；`zz_icc_srgb.jpg` 不触发转换、像素与无配置版本一致；SVG（`zz_vector.svg` 600×400 含渐变/半透明/中文文本）光栅化为 1024×683 并正确显示渐变、半透明青色方块与系统字体文本，`zz_small.svg` 120×80 放大到 1024×683 显示清晰；坏 SVG（`zz_broken.svg`）显示错误占位页并给出 usvg 解析原因，其余图片导航不受影响；M5b 胶片条在 30 张目录中正常显示当前项高亮与滚动。
+- 实机截图见 [docs/screenshots](docs/screenshots)：4K/8K Fit、8K 宽图、透明 PNG 的 Fit/1:1、空闲占位页与错误提示页；M2 新增目录浏览、动图播放/步进、坏图页、空目录页；M3 新增 HUD（显示 / 隐身 / 英文 / 浅色）、旋转 90/180/270、翻转、1:1 旋转、全屏、动图帧指示；M4 新增信息面板（中/英文、浅色）、右键菜单、打开对话框、剪贴板 Toast、共享冲突提示、透明 PNG 预乘 Alpha、420 pt 窄窗口；M5a 新增胶片条/滚动/信息面板 EXIF+直方图/英文浅色/420 pt 窄窗；M5b 新增超大图分块（Fit/1:1/旋转 Fit）、SVG 渲染、Display P3→sRGB 转换（`m5b-tile-fit.png`、`m5b-tile-1to1.png`、`m5b-tile-rot270-fit.png`、`m5b-svg.png`、`m5b-icc-p3.png`）与占位页（`m5b-placeholder-idle.png`、`m5b-placeholder-empty.png`、`m5b-placeholder-error.png`、`m5b-placeholder-narrow-en-light.png`）。
+- M5b 实机验证（release，`WINPIC_TRACE`，本机 RTX 4060 Ti / Windows 125% DPI，`target\testdata\m5b_tiles\wide_20000x1500.png` 与 `target\testdata\m5b_folder` 30 张含 EXIF、动图、透明 PNG、P3/sRGB ICC 图片、SVG 与坏 SVG）：20000×1500 PNG 在 20000 > 16384 的情况下正常打开，trace 记录 `tile pyramid: 20000x1500 uploaded as 10 tiles`（解码 0.0 ms、上传 57.4 ms），Fit 下整条 10 块无缝显示（7%），`1` 进入 1:1 后跨块区域像素正确，`R` 旋转到 270° 后各块位置正确、`0` 回到旋转后 Fit（4%），全程无 `TextureTooLarge`；Display P3 PNG（400×200 四象限）实机 350% 下屏幕采样值为 `(216,93,24) / (192,117,40) / (129,129,129) / (0,205,72)`，与 Pillow/lcms 的 sRGB 参考值逐项一致，trace 记录 `icc: converted 400x200 from embedded profile to sRGB`；`zz_icc_srgb.jpg` 不触发转换、像素与无配置版本一致；SVG（`zz_vector.svg` 600×400 含渐变/半透明/中文文本）光栅化为 1024×683 并正确显示渐变、半透明青色方块与系统字体文本，`zz_small.svg` 120×80 放大到 1024×683 显示清晰；坏 SVG（`zz_broken.svg`）显示错误占位页并给出 usvg 解析原因，其余图片导航不受影响；M5b 胶片条在 30 张目录中正常显示当前项高亮与滚动。占位页修复实机验证：无参数启动的拖放页、空目录页（`m5b_empty`）与坏图页（`zz_broken.png`）上右键均能弹出 16 项原生菜单（无图时定位/复制/壁纸置灰，坏图页“在资源管理器中定位/复制文件路径”可用），坏图页上鼠标侧键 Back 切到上一张 `zz_anim.gif (20/32)`、Forward 回到 `zz_broken.png (21/32)`；英文浅色 + 窄窗（682×541 物理像素）下占位页文案居中且不裁切；图片页的 `1`、拖拽平移、右键菜单回归正常。
 - M5a 实机验证（release，`WINPIC_TRACE`，本机 RTX 4060 Ti / Windows 125% DPI，`target\testdata\m5a_folder` 22 张含 EXIF JPEG、坏图、动图、透明 PNG）：`T` 开关胶片条，缩略图在后台线程 1–3 ms/张生成并全部上传，主线程无解码；当前项高亮，切换图片后自动居中；点击缩略图跳转（标题 `img_05.png (5/22)`、`img_10.jpg (10/22)` 等）；胶片条上滚轮横向滚动（上滚/下滚均生效、不缩放不切图，trace 无 `wheel zoom`）；画布上滚轮仍缩放（`zoom 175.78%`）；胶片条上的左键不触发画布拖拽/双击；`T` 关闭后纹理释放、缓存保留，再次打开瞬时显示；删除文件（回收站）后胶片条列表同步移除、当前项保持/切换正确；坏图缩略图显示 `!` 且不崩溃；空目录/坏图页不显示胶片条；420 pt 窄窗口胶片条自动收窄；英文浅色主题下胶片条、HUD、信息面板与右键菜单一致；胶片条可见 + HUD 淡出后 6 s CPU 增量 0 ms，信息面板 + 胶片条同时打开 5 s CPU 增量 0 ms。信息面板在 `zz_exif_photo.jpg` 上显示相机 `WinPicCam TestModel X1`、镜头 `TestLens 50mm`、快门 `1/250 s`、光圈 `f/2.8`、`ISO 200`、焦距 `50 mm`、拍摄时间 `2024:05:01 12:34:56`，并绘制 RGB + 亮度直方图；普通 PNG/JPG 无 EXIF 时不显示 EXIF 行、仍绘制直方图；`Esc` 先关闭面板；右键菜单 20 项（新增“缩略图胶片条 (T)”带勾选、无图时置灰）。
 - M4 实机验证（release，`WINPIC_TRACE`，本机 RTX 4060 Ti / Windows 125% DPI）：`Ctrl+C` 写入 `CF_DIBV5`（124 字节头、`w=640 h=360 bpp=32 comp=3`、sRGB、Alpha 掩码）+ `CF_DIB`，旋转 90° 后复制得到 `360×640`（变换已烘焙）；`Ctrl+Shift+C` 写入 `CF_HDROP`（`wide=True`、完整 Unicode 路径）；`Delete` 把文件移入回收站（回收站条目增加、目录列表移除、自动切到下一张），用 `FileShare.None` 占用文件时提示共享冲突并保持文件、释放后可重试成功；`I` 打开信息面板（含文件大小/缓存）、`Esc` 先关闭面板；右键菜单（M4 时 15 项，M5a 增至 20 项）全部可读（中/英文/勾选/置灰）、“窗口置顶”切换后再次打开带勾、设为壁纸对 JPG 直接生效且对旋转后的图片生成 `%TEMP%\WinPic\wallpaper-0.png` / `wallpaper-1.png`（M4 审查后改为交替文件名）、在资源管理器中定位成功；`Ctrl+O` 打开对话框（初始目录=当前图片目录、图片/全部文件过滤器）并可取消；文件关联 `--register-association` 写入 HKCU 各键（`OpenWithProgids` 为 REG_NONE、无 ShellEx/CLSID），`--unregister-association` 完整清理且不影响其他关联；配置文件 `single_instance=true` 时第二进程退出并把 `img5.png` 转发给第一进程（标题变为 `img5.png (5/5)`），无参数启动可把最小化窗口恢复；`wheel=navigate` 时滚轮切到上一张；`WINPIC_LANG=en` + `WINPIC_THEME=light` 下信息面板/Toast/菜单为英文浅色；透明 PNG 在棋盘格上半透明区域无亮边/暗边；静态图+HUD 淡出后 10 s CPU 增量 0 ms；420 pt 窄窗口顶栏不溢出；`F11` 全屏 / `Esc` 先退全屏再关闭、`R/L/H/V`、`←/→`、`Home/End`、`Space`、拖拽、双击等 M1–M3 回归通过。
 
@@ -260,6 +269,13 @@ M5b：超大图分块（20000×1500，Fit / 1:1 / 旋转 270° 后 Fit）、SVG 
 ![M5b 旋转 270° Fit](docs/screenshots/m5b-tile-rot270-fit.png)
 ![M5b SVG](docs/screenshots/m5b-svg.png)
 ![M5b ICC P3](docs/screenshots/m5b-icc-p3.png)
+
+M5b 占位页（右键/侧键可透传）与窄窗英文浅色：
+
+![M5b 拖放占位页](docs/screenshots/m5b-placeholder-idle.png)
+![M5b 空目录占位页](docs/screenshots/m5b-placeholder-empty.png)
+![M5b 坏图占位页](docs/screenshots/m5b-placeholder-error.png)
+![M5b 窄窗英文浅色占位页](docs/screenshots/m5b-placeholder-narrow-en-light.png)
 ![M3 HUD](docs/screenshots/m3-hud-visible.png)
 ![M3 HUD 隐身](docs/screenshots/m3-hud-hidden.png)
 ![M3 旋转 90°](docs/screenshots/m3-rotate-90.png)
@@ -289,7 +305,7 @@ M5b：超大图分块（20000×1500，Fit / 1:1 / 旋转 270° 后 Fit）、SVG 
 - 动图每帧仍会重建 mip view 与 bind group（可复用优化留待后续）；rescan 时若同路径资源重新解码，会保留当前动画/相机状态。
 - 目录监听只对受支持的图片文件事件触发重扫；纯目录元数据事件（无扩展名）会被忽略。
 - 没有幻灯片 / 图片编辑；M4 已提供信息面板、右键菜单、回收站删除、剪贴板、壁纸、文件关联与单实例，M5a 已提供缩略图胶片条、EXIF 与直方图。
-- 解码层限制：单边 ≤ 32768 px、单缓冲区解码内存预算 512 MiB、动画 600 帧/256 MiB、源文件 512 MiB。GPU 侧 M5b 起按 2048×2048 分块，不再受单张纹理上限限制；单张分块图会占用多张纹理（例如 32768×1500 为 16 块），每块独立 mip 链。
+- 解码层限制：单边 ≤ 32768 px、单缓冲区解码内存预算按物理内存取 512 MiB–2 GiB（M5c；低于下限的小内存机器仍可能拒绝约 517 MiB 的大图）、动画 600 帧/256 MiB、源文件 512 MiB。GPU 侧 M5b 起按 2048×2048 分块，不再受单张纹理上限限制；单张分块图会占用多张纹理（例如 32768×1500 为 16 块），每块独立 mip 链。
 - ICC 色彩管理（M5b）：仅对 RGB 配置转换到 sRGB（不处理 CMYK/Gray 配置，遇到则保持原像素）；仅在解码时读取配置，不支持按显示器配置做 Display P3 输出；`color_management = false` 可关闭。
 - **M4 已知限制**：右键菜单是 `TrackPopupMenu` 阻塞模态，菜单打开期间事件循环暂停（关闭后恢复，不丢状态）；壁纸临时 PNG 交替写到 `%TEMP%\WinPic\wallpaper-0.png` / `wallpaper-1.png` 并留在磁盘（Windows 记住该路径）；文件关联仅写 HKCU、需要用户在系统“默认应用”页确认，不注册缩略图/预览 Handler；单实例默认关闭，互斥体/管道仅限当前登录会话（`Local\`）；剪贴板复制按当前帧在 UI 线程烘焙（大图会有一次短暂同步拷贝），`Ctrl+C` 不包含缩放/平移；Toast 不接收点击，信息面板不提供编辑；`Delete` 无确认框，但始终进回收站。
 - **M5b 已知限制**：Tile Pyramid 仅在加载时按 2048×2048 切块并各自生成 mip 链，未实现按倍率重建的低分辨率金字塔层；分块间边界按各自 mip 采样（Fit 下接缝在极端缩放下可能有细微差异）。SVG 在解码时按固定分辨率光栅化（最长边 1024–8192 px），深度放大不会按倍率重新光栅化，放大到 200% 以上会看到像素放大；SVG 文本依赖系统字体，`<image href>` 外部资源仅在按文件路径打开时解析；不支持 SVGZ 文件扩展名（仅扫描 `.svg`）。AVIF / JPEG XL / RAW / HEIC 未支持。胶片条缩略图对 SVG 同样按首帧光栅化后的图像缩放。
@@ -299,7 +315,8 @@ M5b：超大图分块（20000×1500，Fit / 1:1 / 旋转 270° 后 Fit）、SVG 
 
 ## 代码审查入口
 
-- `src/decoder/`：零占用读取、格式嗅探、EXIF、GIF/WebP 动图、限制与 45 项测试（`src/decoder/tests.rs` 与 `tests/fixtures/decoder/`；M2 夹具可由 `generate_fixtures.py` 复现）。
+- `src/memory.rs`（M5c）：物理内存查询（`GlobalMemoryStatusEx`）、`decode_budget_for` / `cache_capacity_for` / `decode_workers_for` 纯策略、进程级一次性缓存与 5 项测试。
+- `src/decoder/`：零占用读取、格式嗅探、EXIF、GIF/WebP 动图、按内存自适应的解码预算、JPEG reduced-IDCT 缩略图解码（`decode_thumbnail_file` / `jpeg_thumbnail_scale`）与 69 项测试（`src/decoder/tests.rs` 与 `tests/fixtures/decoder/`；M2 夹具可由 `generate_fixtures.py` 复现）。
 - `src/fs/`：目录扫描、自然排序、监听与 34 项测试。
 - `src/cache/`：字节 LRU、解码池、预读窗口与 47 项测试。
 - `src/session.rs`：目录重扫协调、播放时钟与 16 项测试。
