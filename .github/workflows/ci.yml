@@ -20,7 +20,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          # Fetch all history/tags by ref so checkout never depends on fetching a raw commit SHA.
+          fetch-depth: 0
 
       - name: Use upstream crates.io instead of the local rsproxy mirror
         shell: pwsh

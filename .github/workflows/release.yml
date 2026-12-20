@@ -24,7 +24,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          # Fetch all history/tags by ref so checkout never depends on fetching a raw commit SHA.
+          fetch-depth: 0
 
       - name: Resolve release tag
         id: tag
@@ -97,7 +100,7 @@ jobs:
           Get-Item $zip, "$zip.sha256", "target/release/win_picture.exe" | Format-Table Name, Length
 
       - name: Create or update GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
           target_commitish: ${{ github.sha }}

@@ -108,7 +108,7 @@ git tag v1.0.1
 git push origin v1.0.1
 ```
 
-- `.github/workflows/release.yml`（`windows-latest`，`permissions: contents: write`）依次执行：检出代码 → 删除本地 `.cargo/config.toml` 的 rsproxy 镜像配置（CI 改用 crates.io）→ 安装 stable 工具链 → 缓存 cargo → `cargo fmt --all -- --check` → `cargo test --locked` → `cargo build --release --locked` → 打包与校验和 → 通过 `softprops/action-gh-release@v2` 创建或更新 Release（自动生成 release notes）。
+- `.github/workflows/release.yml`（`windows-latest`，`permissions: contents: write`）依次执行：检出代码 → 删除本地 `.cargo/config.toml` 的 rsproxy 镜像配置（CI 改用 crates.io）→ 安装 stable 工具链 → 缓存 cargo → `cargo fmt --all -- --check` → `cargo test --locked` → `cargo build --release --locked` → 打包与校验和 → 通过 `softprops/action-gh-release@v3` 创建或更新 Release（自动生成 release notes）。
 - Release 资产：`win_picture-<tag>-windows-x64.zip`（含 `win_picture.exe` 与 `README.md`）、`win_picture-<tag>-windows-x64.zip.sha256`（同时记录 zip 与 exe 的 SHA256）、单独的 `win_picture.exe`。
 - `.github/workflows/ci.yml` 在 push / pull request / 手动触发时于 `windows-latest` 运行 `cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`，同样在 CI 中移除 rsproxy 镜像配置。本地开发可继续保留 `.cargo/config.toml`；依赖版本由已提交的 `Cargo.lock` 与 `--locked` 固定。
 
