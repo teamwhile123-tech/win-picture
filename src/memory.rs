@@ -14,7 +14,7 @@
 //!   16 GiB machine with 8 GiB free also gets 2 GiB; an 8 GiB machine with
 //!   6 GiB free gets 1 GiB; a low-memory machine keeps the 512 MiB floor.
 //! * **Asset cache**: twice the decode budget, but capped at
-//!   [`MAX_CACHE_CAPACITY_BYTES`] (1.5 GiB) and at half of the available
+//!   [`MAX_CACHE_CAPACITY_BYTES`] (512 MiB) and at half of the available
 //!   memory. The cap keeps several simultaneously open windows (one process
 //!   each) from each holding multiple GiB of decoded pixels; the dynamic
 //!   prefetch window (see `session::prefetch_extent`) additionally shrinks
@@ -27,7 +27,7 @@
 //!   [`decode_workers_for`].
 //!
 //! On platforms where the physical memory cannot be queried the conservative
-//! 512 MiB floor (and a 1 GiB cache) is used.
+//! 512 MiB floor (and a 512 MiB cache) is used.
 
 use std::sync::OnceLock;
 
@@ -47,15 +47,17 @@ pub const MIN_DECODE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 /// 23200 x 23200). The hard dimension cap of 32768 px per side still applies.
 pub const MAX_DECODE_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Maximum default asset-cache capacity (1.5 GiB).
+/// Maximum default asset-cache capacity (512 MiB).
 ///
 /// The dynamic default ([`cache_capacity_for`]) never exceeds this even on
-/// machines with enough RAM for a 4 GiB cache: with the default five-image
-/// prefetch window replaced by the size-aware window, 1.5 GiB holds the
-/// current image plus its prefetched neighbours for all realistic series,
-/// and bounds the per-process retained pixels when several windows are open.
+/// machines with enough RAM for a larger cache: with the size-aware prefetch
+/// window (and out-of-window pruning of large images), 512 MiB holds the
+/// current image plus its prefetched neighbours for normal series and bounds
+/// per-process retained pixels when several windows are open. Oversized
+/// images larger than this cap are still decoded (up to the per-image decode
+/// budget of 2 GiB) and displayed, just not retained in the CPU cache.
 /// A user-supplied `cache_limit_mb` in `config.toml` may override it.
-pub const MAX_CACHE_CAPACITY_BYTES: u64 = 1536 * 1024 * 1024;
+pub const MAX_CACHE_CAPACITY_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Physical memory reported by the operating system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -117,9 +119,9 @@ pub fn decode_budget_for(memory: Option<PhysicalMemory>) -> u64 {
 /// Pure policy: default asset-cache capacity for a physical-memory snapshot.
 ///
 /// Twice the decode budget, capped at half of the available memory and at
-/// [`MAX_CACHE_CAPACITY_BYTES`] (1.5 GiB), and never below the decode budget
-/// unless that budget itself exceeds the cap (a 2 GiB-budget machine gets a
-/// 1.5 GiB cache; the largest images are then displayed but not retained).
+/// [`MAX_CACHE_CAPACITY_BYTES`] (512 MiB), and never below the decode budget
+/// unless that budget itself exceeds the cap (images larger than 512 MiB are
+/// still decoded and displayed, just not retained).
 pub fn cache_capacity_for(memory: Option<PhysicalMemory>) -> u64 {
     let budget = decode_budget_for(memory);
     let doubled = budget.saturating_mul(2);
@@ -134,7 +136,7 @@ pub fn cache_capacity_for(memory: Option<PhysicalMemory>) -> u64 {
 
 /// Pure policy: how many decode workers may run concurrently.
 ///
-/// The cache reservation ([`cache_capacity_for`], capped at 1.5 GiB) is
+/// The cache reservation ([`cache_capacity_for`], capped at 512 MiB) is
 /// deducted from the available memory first; each worker is then charged
 /// its transient peak of `2 * budget` (native RGB/RGBA16 buffer plus final
 /// buffer), so `cache + workers * 2 * budget <= available` holds whenever
@@ -264,8 +266,8 @@ mod tests {
     }
 
     #[test]
-    fn cache_capacity_is_twice_the_budget_capped_by_available_memory_and_1_5_gib() {
-        // Big machines hit the 1.5 GiB cap (previously 4 GiB).
+    fn cache_capacity_is_twice_the_budget_capped_by_available_memory_and_512_mib() {
+        // Every tier hits the 512 MiB cap since MIN_DECODE_BUDGET_BYTES is 512 MiB.
         assert_eq!(
             cache_capacity_for(Some(memory(64, 36))),
             MAX_CACHE_CAPACITY_BYTES
@@ -282,16 +284,19 @@ mod tests {
             cache_capacity_for(Some(memory(8, 6))),
             MAX_CACHE_CAPACITY_BYTES
         );
-        // 4 GiB with 3 GiB free: 2 * 512 MiB = 1 GiB <= 1.5 GiB.
-        assert_eq!(cache_capacity_for(Some(memory(4, 3))), GIB);
+        // 4 GiB with 3 GiB free: 2 * 512 MiB = 1 GiB, capped at 512 MiB.
+        assert_eq!(
+            cache_capacity_for(Some(memory(4, 3))),
+            MAX_CACHE_CAPACITY_BYTES
+        );
         // Available memory smaller than the doubled budget caps the cache,
-        // but it never drops below the decode budget.
+        // but it never drops below the decode budget (up to the cap).
         assert_eq!(
             cache_capacity_for(Some(memory(8, 1))),
             MIN_DECODE_BUDGET_BYTES
         );
-        // Unknown memory: twice the conservative floor.
-        assert_eq!(cache_capacity_for(None), GIB);
+        // Unknown memory: twice the conservative floor, capped at 512 MiB.
+        assert_eq!(cache_capacity_for(None), MAX_CACHE_CAPACITY_BYTES);
         for snapshot in [
             None,
             Some(memory(4, 3)),
@@ -303,14 +308,14 @@ mod tests {
             let budget = decode_budget_for(snapshot);
             let cache = cache_capacity_for(snapshot);
             // The cache holds the largest image whenever the budget fits the
-            // cap; on 2 GiB-budget machines it holds the cap instead.
+            // cap; on larger-budget machines it holds the cap instead.
             assert!(
                 cache >= budget.min(MAX_CACHE_CAPACITY_BYTES),
                 "cache {cache} must hold a {budget} image up to the cap"
             );
             assert!(
                 cache <= MAX_CACHE_CAPACITY_BYTES,
-                "cache {cache} exceeds the 1.5 GiB cap"
+                "cache {cache} exceeds the 512 MiB cap"
             );
             assert!(cache >= MIN_DECODE_BUDGET_BYTES);
         }
@@ -318,18 +323,18 @@ mod tests {
 
     #[test]
     fn workers_are_limited_by_available_memory_and_default() {
-        // Cache reservation (1.5 GiB cap) is deducted first, then each
+        // Cache reservation (512 MiB cap) is deducted first, then each
         // worker is charged 2 * budget of transient peak memory.
-        // 64 GiB / 36 GiB free, 2 GiB budget: (36 - 1.5) / 4 = 8 -> 4 workers.
+        // 64 GiB / 36 GiB free, 2 GiB budget: (36 - 0.5) / 4 = 8 -> 4 workers.
         assert_eq!(decode_workers_for(Some(memory(64, 36)), 4), 4);
-        // 16 GiB / 8 GiB free, 2 GiB budget: (8 - 1.5) / 4 = 1 worker.
+        // 16 GiB / 8 GiB free, 2 GiB budget: (8 - 0.5) / 4 = 1 worker.
         assert_eq!(decode_workers_for(Some(memory(16, 8)), 4), 1);
-        // 16 GiB / 4 GiB free, 1 GiB budget: (4 - 1.5) / 2 = 1 worker.
+        // 16 GiB / 4 GiB free, 1 GiB budget: (4 - 0.5) / 2 = 1 worker.
         assert_eq!(decode_workers_for(Some(memory(16, 4)), 4), 1);
-        // 8 GiB / 6 GiB free, 1 GiB budget: (6 - 1.5) / 2 = 2 workers.
+        // 8 GiB / 6 GiB free, 1 GiB budget: (6 - 0.5) / 2 = 2 workers.
         assert_eq!(decode_workers_for(Some(memory(8, 6)), 4), 2);
-        // 32 GiB / 10 GiB free, 2 GiB budget: (10 - 1.5) / 4 = 2 workers
-        // (1.5 cache + 2 x 4 transient = 9.5 GiB <= 10 GiB).
+        // 32 GiB / 10 GiB free, 2 GiB budget: (10 - 0.5) / 4 = 2 workers
+        // (0.5 cache + 2 x 4 transient = 8.5 GiB <= 10 GiB).
         assert_eq!(decode_workers_for(Some(memory(32, 10)), 4), 2);
         // A two-core default caps the result even when memory allows more.
         assert_eq!(decode_workers_for(Some(memory(64, 36)), 2), 2);

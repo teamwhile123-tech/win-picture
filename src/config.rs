@@ -149,7 +149,7 @@ pub struct Config {
     pub color_management: bool,
     /// Optional override of the decoded-asset cache capacity, in MiB
     /// (`cache_limit_mb`). `None` uses the physical-memory derived default
-    /// (see [`crate::memory::cache_capacity_bytes`], capped at 1.5 GiB).
+    /// (see [`crate::memory::cache_capacity_bytes`], capped at 512 MiB).
     pub cache_limit_mb: Option<u64>,
     /// Optional override of the prefetch radius around the current image
     /// (`prefetch_radius`); `0` disables neighbour prefetching. `None` uses
@@ -434,7 +434,7 @@ impl Config {
                 "\n",
                 "# Optional decoded-asset cache capacity in MiB. Omit for the\n",
                 "# automatic default (derived from physical memory, capped at\n",
-                "# 1536). Example: cache_limit_mb = 1024\n",
+                "# 512). Example: cache_limit_mb = 1024\n",
                 "{cache_limit_line}",
                 "\n",
                 "# Optional prefetch radius around the current image (0 disables\n",
@@ -1173,7 +1173,7 @@ mod tests {
             .replace("wheel = \"zoom\"", "wheel = \"navigate\"")
             .replace("color_management = true", "color_management = false")
             .replace(
-                "# 1536). Example: cache_limit_mb = 1024\n",
+                "# 512). Example: cache_limit_mb = 1024\n",
                 "cache_limit_mb = 1024\n",
             )
             .replace(

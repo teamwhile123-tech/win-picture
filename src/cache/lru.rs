@@ -183,6 +183,30 @@ impl<K: Eq + Hash + Clone, V> ByteLru<K, V> {
         self.capacity
     }
 
+    /// Removes every entry for which `keep(&key, &value)` returns `false`,
+    /// returning the removed `(key, value)` pairs from least to most recently
+    /// used.
+    pub fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) -> Vec<(K, V)> {
+        let mut removed = Vec::new();
+        let mut cursor = self.tail;
+        while let Some(index) = cursor {
+            let (prev, should_drop) = {
+                let entry = self.entries[index]
+                    .as_ref()
+                    .expect("a linked LRU node must occupy its slot");
+                (entry.prev, !keep(&entry.key, &entry.value))
+            };
+            if should_drop {
+                let entry = self.take_entry(index);
+                self.map.remove(&entry.key);
+                self.bytes -= entry.size;
+                removed.push((entry.key, entry.value));
+            }
+            cursor = prev;
+        }
+        removed
+    }
+
     /// Removes all entries and returns them from least to most recently used.
     pub fn clear(&mut self) -> Vec<(K, V)> {
         let mut removed = Vec::with_capacity(self.map.len());
@@ -454,6 +478,31 @@ mod tests {
         assert!(evicted.is_empty());
         assert_eq!(lru.len(), 3);
         assert_eq!(lru.bytes(), 100);
+    }
+
+    #[test]
+    fn retain_removes_matching_entries_and_updates_accounting() {
+        let mut lru = cache(100);
+        lru.insert(key("a"), 1, 20);
+        lru.insert(key("b"), 2, 30);
+        lru.insert(key("c"), 3, 15);
+        lru.insert(key("d"), 4, 25);
+        // Touch b so recency order (LRU -> MRU) is: a, c, d, b.
+        assert_eq!(lru.get(&key("b")), Some(&2));
+        let removed = lru.retain(|k, _| k == "b" || k == "c");
+        assert_eq!(removed, vec![(key("a"), 1), (key("d"), 4)]);
+        assert_eq!(lru.len(), 2);
+        assert_eq!(lru.bytes(), 45);
+        assert!(!lru.contains(&key("a")));
+        assert!(!lru.contains(&key("d")));
+        assert!(lru.contains(&key("b")));
+        assert!(lru.contains(&key("c")));
+        // Recency order among survivors is preserved: c is older than b.
+        let evicted = lru.insert(key("e"), 5, 70);
+        assert_eq!(evicted, vec![(key("c"), 3)]);
+        assert_eq!(lru.bytes(), 100);
+        assert!(lru.contains(&key("b")));
+        assert!(lru.contains(&key("e")));
     }
 
     #[test]

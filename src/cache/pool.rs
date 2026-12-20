@@ -120,7 +120,7 @@ impl Default for PoolConfig {
     /// [`crate::memory::decode_worker_limit`]); the cache budget is derived
     /// from the physical memory as well (see
     /// [`crate::memory::cache_capacity_bytes`], twice the per-image decode
-    /// budget, capped at 1.5 GiB); the in-flight estimate ceiling defaults to
+    /// budget, capped at 512 MiB); the in-flight estimate ceiling defaults to
     /// [`DEFAULT_MAX_IN_FLIGHT_BYTES`].
     fn default() -> Self {
         let cores = thread::available_parallelism()
@@ -188,6 +188,7 @@ impl AssetPool {
                 lru: ByteLru::new(config.capacity_bytes),
                 failures: HashMap::new(),
                 decode_times: HashMap::new(),
+                prune_large_above_bytes: crate::session::PREFETCH_NORMAL_MAX_BYTES,
                 window: Window::empty(0),
                 tasks: HashMap::new(),
                 queue: BinaryHeap::new(),
@@ -336,6 +337,22 @@ impl AssetPool {
 
         let order = window.priority_order();
         state.window = window;
+
+        // Immediately evict large cached assets (above the normal-image
+        // threshold) that fell outside the new window so their pixel buffers
+        // are freed without waiting for LRU pressure. Normal images keep
+        // regular LRU behaviour.
+        let prune_threshold = state.prune_large_above_bytes;
+        let evicted = {
+            let State { lru, window, .. } = &mut *state;
+            lru.retain(|key, asset| {
+                asset.rgba_bytes() <= prune_threshold || window.index_of(key).is_some()
+            })
+        };
+        for (evicted_key, _) in evicted {
+            state.decode_times.remove(&evicted_key);
+        }
+
         let mut new_jobs = 0usize;
         for index in order {
             let path = state.window.paths[index].clone();
@@ -399,10 +416,11 @@ impl AssetPool {
         if drop_queued {
             state.tasks.remove(&key);
         }
-        let evicted = state.lru.insert(key, asset, size);
+        let evicted = state.lru.insert(key.clone(), asset, size);
         for (evicted_key, _) in evicted {
             state.decode_times.remove(&evicted_key);
         }
+        state.decode_times.remove(&key);
     }
 
     /// Removes `path` from the LRU (and forgets its recorded decode time),
@@ -633,6 +651,9 @@ struct State {
     /// the LRU (and pruned when the entry is evicted), so a later cache hit
     /// can report the true decode cost instead of `0`.
     decode_times: HashMap<PathKey, Duration>,
+    /// RGBA8 byte threshold above which cached entries outside the active
+    /// window are pruned immediately on window updates.
+    prune_large_above_bytes: u64,
     /// Summed estimated decoded bytes of the tasks currently running; see
     /// [`PoolConfig::max_in_flight_bytes`]. Incremented when a job is popped
     /// and decremented when its result is accepted/discarded.
@@ -1086,7 +1107,9 @@ fn process_job(shared: &Shared, job: Job) {
                     for (evicted_key, _) in evicted {
                         state.decode_times.remove(&evicted_key);
                     }
-                    state.decode_times.insert(job.key.clone(), decode_time);
+                    if state.lru.contains(job.key.as_path()) {
+                        state.decode_times.insert(job.key.clone(), decode_time);
+                    }
                     Ok(asset)
                 }
                 Ok(Err(err)) => {
@@ -1440,7 +1463,7 @@ mod tests {
         );
         assert!(
             config.capacity_bytes <= crate::memory::MAX_CACHE_CAPACITY_BYTES,
-            "the default cache must stay within the 1.5 GiB cap"
+            "the default cache must stay within the 512 MiB cap"
         );
         assert_eq!(config.max_in_flight_bytes, DEFAULT_MAX_IN_FLIGHT_BYTES);
     }
@@ -2607,6 +2630,145 @@ mod tests {
         assert_eq!(pool.cached_count(), 2);
         assert_eq!(active_tasks(&pool), 0);
         assert_no_more_events(&pool, &events, 1);
+        pool.shutdown();
+    }
+
+    fn set_prune_threshold(pool: &AssetPool, bytes: u64) {
+        pool.shared
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .prune_large_above_bytes = bytes;
+    }
+
+    fn decode_times_count(pool: &AssetPool) -> usize {
+        pool.shared
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .decode_times
+            .len()
+    }
+
+    #[test]
+    fn out_of_window_large_assets_are_pruned_immediately_while_in_window_stay() {
+        // 16x16 opaque BMP: byte_size = 768 B, rgba_bytes = 1024 B (> 512).
+        let files: Vec<TempFile> = (0..5)
+            .map(|_| {
+                let file = temp_path("bmp");
+                write_bmp(&file.path, 16, 16);
+                file
+            })
+            .collect();
+        let paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
+        let events = Events::new();
+        let pool = AssetPool::new(config(1, 64 * 1024), recorder(&events));
+        set_prune_threshold(&pool, 512);
+
+        // Cache all five images first (center = 2, radius = 2).
+        pool.set_window(1, window_of(&paths), 2, 2);
+        let ready = wait_settled(&pool, &events, 5, TIMEOUT);
+        assert!(ready.iter().all(|event| event.result.is_ok()));
+        assert_eq!(pool.cached_count(), 5);
+        assert_eq!(decode_times_count(&pool), 5);
+
+        // Move to asymmetric window [2, 3] (backward = 0, forward = 1, like an
+        // oversized image moving forward). Entries 0, 1, 4 are large and out
+        // of window, so they must be evicted immediately together with their
+        // decode_times; entries 2 and 3 must stay cached.
+        let paths_with_variant = vec![
+            paths[0].clone(),
+            paths[1].clone(),
+            variant_spelling(&paths[2]),
+            paths[3].clone(),
+            paths[4].clone(),
+        ];
+        pool.set_window_extent(2, window_of(&paths_with_variant), 2, 0, 1, 1024);
+        assert_eq!(pool.cached_count(), 2);
+        assert_eq!(decode_times_count(&pool), 2);
+        assert!(pool.get_cached(&paths[0]).is_none());
+        assert!(pool.get_cached(&paths[1]).is_none());
+        assert!(pool.get_cached(&paths[4]).is_none());
+        assert_eq!(pool.decode_time(&paths[0]), None);
+        assert_eq!(pool.decode_time(&paths[1]), None);
+        assert_eq!(pool.decode_time(&paths[4]), None);
+        assert!(pool.get_cached(&paths[2]).is_some());
+        assert!(pool.get_cached(&paths[3]).is_some());
+        assert!(pool.decode_time(&paths[2]).is_some());
+        assert!(pool.decode_time(&paths[3]).is_some());
+        assert_eq!(active_tasks(&pool), 0);
+        pool.shutdown();
+    }
+
+    #[test]
+    fn normal_sized_assets_stay_cached_outside_the_window() {
+        // 8x8 opaque BMP: byte_size = 192 B, rgba_bytes = 256 B (<= 512).
+        let files: Vec<TempFile> = (0..4)
+            .map(|_| {
+                let file = temp_path("bmp");
+                write_bmp(&file.path, 8, 8);
+                file
+            })
+            .collect();
+        let paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
+        let events = Events::new();
+        let pool = AssetPool::new(config(1, 64 * 1024), recorder(&events));
+        set_prune_threshold(&pool, 512);
+
+        pool.set_window(1, window_of(&paths), 0, 3);
+        let ready = wait_settled(&pool, &events, 4, TIMEOUT);
+        assert!(ready.iter().all(|event| event.result.is_ok()));
+        assert_eq!(pool.cached_count(), 4);
+        assert_eq!(decode_times_count(&pool), 4);
+
+        // Shrink the window to only index 3; normal-sized entries 0..=2 must
+        // remain in the LRU under normal LRU rules.
+        pool.set_window_extent(2, window_of(&paths), 3, 0, 0, 256);
+        assert_eq!(pool.cached_count(), 4);
+        assert_eq!(decode_times_count(&pool), 4);
+        for path in &paths {
+            assert!(pool.get_cached(path).is_some());
+            assert!(pool.decode_time(path).is_some());
+        }
+        pool.shutdown();
+    }
+
+    #[test]
+    fn decode_times_not_recorded_for_oversized_assets_and_cleaned_on_eviction() {
+        // 1. Oversized asset rejected by the LRU must not leak decode_times.
+        let events = Events::new();
+        let tiny = AssetPool::new(config(1, 10), recorder(&events));
+        let rgb = fixture_path("rgb.png"); // 18 bytes stored
+        tiny.set_window(1, window_of(std::slice::from_ref(&rgb)), 0, 0);
+        let ready = wait_settled(&tiny, &events, 1, TIMEOUT);
+        assert!(ready[0].result.is_ok());
+        assert_eq!(tiny.cached_count(), 0);
+        assert_eq!(tiny.decode_time(&rgb), None);
+        assert_eq!(decode_times_count(&tiny), 0);
+        tiny.shutdown();
+
+        // 2. LRU eviction and explicit evict() must drop decode_times.
+        let events = Events::new();
+        let pool = AssetPool::new(config(1, 42), recorder(&events));
+        let rgba = fixture_path("rgba.png"); // 24 bytes
+        let gray = fixture_path("gray.png"); // 9 bytes
+        // rgb (18) + rgba (24) = 42 fits; adding gray (9) evicts rgb (18).
+        let paths = vec![rgb.clone(), rgba.clone(), gray.clone()];
+        pool.set_window(1, window_of(&paths), 0, 2);
+        let ready = wait_settled(&pool, &events, 3, TIMEOUT);
+        assert!(ready.iter().all(|event| event.result.is_ok()));
+        assert_eq!(pool.cached_count(), 2);
+        assert_eq!(decode_times_count(&pool), 2);
+        assert!(pool.get_cached(&rgb).is_none());
+        assert_eq!(pool.decode_time(&rgb), None);
+        assert!(pool.decode_time(&rgba).is_some());
+        assert!(pool.decode_time(&gray).is_some());
+
+        assert!(pool.evict(&rgba));
+        assert_eq!(pool.cached_count(), 1);
+        assert_eq!(decode_times_count(&pool), 1);
+        assert_eq!(pool.decode_time(&rgba), None);
+        assert!(pool.decode_time(&gray).is_some());
         pool.shutdown();
     }
 
