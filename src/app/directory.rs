@@ -55,6 +55,8 @@ impl WinPicApp {
         self.scan_kind = ScanKind::Idle;
         self.rescan_pending = false;
         self.auto_skip_remaining = 0;
+        self.last_nav_dispatch = None;
+        self.deferred_nav_deadline = None;
         self.info_requested = None;
         self.thumb_textures.clear();
         self.thumb_lru.clear();
@@ -131,6 +133,8 @@ impl WinPicApp {
         self.scanning = true;
         self.empty_directory = false;
         self.auto_skip_remaining = 0;
+        self.last_nav_dispatch = None;
+        self.deferred_nav_deadline = None;
         self.camera = None;
         self.fit_mode = true;
         self.drag_last = None;
@@ -340,12 +344,15 @@ impl WinPicApp {
                             self.generation = self.generation.wrapping_add(1);
                             let generation = self.generation;
                             if let Some(listing) = self.directory.clone() {
-                                self.pool.set_window(
+                                let asset_bytes = self.known_asset_bytes();
+                                self.set_prefetch_window(
                                     generation,
                                     listing,
                                     position,
-                                    PREFETCH_RADIUS,
+                                    asset_bytes,
                                 );
+                                self.deferred_nav_deadline = None;
+                                self.last_nav_dispatch = Some(Instant::now());
                             }
                             self.update_window_title();
                             self.request_redraw();
@@ -428,8 +435,10 @@ impl WinPicApp {
                 }
                 self.generation = self.generation.wrapping_add(1);
                 let generation = self.generation;
-                self.pool
-                    .set_window(generation, new_listing, position, PREFETCH_RADIUS);
+                let asset_bytes = self.known_asset_bytes();
+                self.set_prefetch_window(generation, new_listing, position, asset_bytes);
+                self.deferred_nav_deadline = None;
+                self.last_nav_dispatch = Some(Instant::now());
                 self.update_window_title();
                 if self.current_asset.is_none() && self.loading_error.is_some() {
                     // Retry a file that previously failed but is still listed.
@@ -468,6 +477,98 @@ impl WinPicApp {
         }
     }
 
+    /// Decoded RGBA8 size of the image currently on the canvas, or `0` when
+    /// none is decoded yet. Used as the prefetch estimate when the target
+    /// image itself is not cached yet (neighbouring files in a folder are
+    /// almost always from the same series/camera).
+    fn known_asset_bytes(&self) -> u64 {
+        if let Some(asset) = self.current_asset.as_ref() {
+            return asset.rgba_bytes();
+        }
+        // GPU-only oversized image (CPU copy released): the camera still
+        // knows the source dimensions.
+        self.camera.as_ref().map_or(0, |camera| {
+            let (width, height) = camera.image_size();
+            u64::from(width) * u64::from(height) * 4
+        })
+    }
+
+    /// Streams the next chunk of a staged tile upload (preview already on
+    /// screen) and, once complete, releases the CPU copy of an oversized
+    /// static image whose pixels now live only on the GPU.
+    pub(super) fn drive_staged_upload(&mut self) {
+        let pending = self
+            .render_ctx
+            .as_ref()
+            .is_some_and(|ctx| ctx.has_pending_upload());
+        if !pending {
+            return;
+        }
+        let Some(asset) = self.current_asset.clone() else {
+            return;
+        };
+        let Some(frame) = session::frame_image(&asset, 0) else {
+            return;
+        };
+        let viewport = self.viewport_size();
+        let camera = self.camera.as_ref();
+        let Some(render_ctx) = self.render_ctx.as_mut() else {
+            return;
+        };
+        // ~6 ms of tile copy+upload per frame keeps the UI thread smooth
+        // while the preview stays visible underneath.
+        let complete =
+            render_ctx.upload_pending_budget(frame, camera, viewport, Duration::from_millis(6));
+        if complete {
+            self.maybe_release_oversized_cpu_copy();
+        }
+    }
+
+    /// After a staged (or full) GPU upload of a static image larger than
+    /// 256 MiB RGBA-equivalent completed, drops the pool's cached copy and
+    /// the app's `Arc`, so the pixels live only in GPU textures. Actions
+    /// that need CPU pixels (copy image, wallpaper render, info histogram)
+    /// re-decode from disk on demand. Animated assets are exempt (playback
+    /// needs the frames).
+    fn maybe_release_oversized_cpu_copy(&mut self) {
+        let Some(asset) = self.current_asset.clone() else {
+            return;
+        };
+        if asset.is_animated() || asset.rgba_bytes() <= 256 * 1024 * 1024 {
+            return;
+        }
+        let Some(path) = self.displayed_path.clone() else {
+            return;
+        };
+        self.pool.evict(&path);
+        self.current_asset = None;
+        trace::log(format!(
+            "gpu-only: released CPU copy of {} ({:.1} MiB RGBA-equivalent) after GPU upload; pixels re-decoded on demand",
+            path.display(),
+            asset.rgba_bytes() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+
+    /// Refreshes the pool window around `center` with the size- and
+    /// direction-aware extent for an image of `asset_bytes` decoded bytes:
+    /// normal images keep the configured radius, large images narrow to ±1,
+    /// and oversized images prefetch only `center + last_nav_dir`.
+    fn set_prefetch_window(
+        &self,
+        generation: u64,
+        listing: Arc<[PathBuf]>,
+        center: usize,
+        asset_bytes: u64,
+    ) {
+        let (backward, forward) = session::prefetch_extent(
+            asset_bytes,
+            self.config.effective_prefetch_radius(),
+            self.last_nav_dir,
+        );
+        self.pool
+            .set_window_extent(generation, listing, center, backward, forward, asset_bytes);
+    }
+
     /// Navigates to an index in the mounted listing, refreshing the prefetch
     /// window and applying a cached asset immediately when available.
     pub(super) fn navigate_to(&mut self, index: usize) {
@@ -478,6 +579,11 @@ impl WinPicApp {
             return;
         }
         let index = index.min(listing.len() - 1);
+        if index > self.index {
+            self.last_nav_dir = 1;
+        } else if index < self.index {
+            self.last_nav_dir = -1;
+        }
         self.index = index;
         let path = listing[index].clone();
         self.current_file = Some(path.clone());
@@ -494,16 +600,21 @@ impl WinPicApp {
 
         // A cache hit is applied without a worker round-trip or loading flash.
         if let Some(asset) = self.pool.get_cached(&listing[index]) {
-            self.pool
-                .set_window(generation, listing, index, PREFETCH_RADIUS);
+            self.deferred_nav_deadline = None;
+            self.last_nav_dispatch = Some(Instant::now());
+            let asset_bytes = asset.rgba_bytes();
+            let decode_time = self.pool.decode_time(&path).unwrap_or_default();
+            self.set_prefetch_window(generation, listing, index, asset_bytes);
             self.pending_decode = false;
-            self.apply_asset(asset, Duration::ZERO);
+            self.apply_asset(asset, decode_time);
             self.request_redraw();
             return;
         }
         if let Some(err) = self.pool.get_failure(&listing[index]) {
-            self.pool
-                .set_window(generation, listing.clone(), index, PREFETCH_RADIUS);
+            self.deferred_nav_deadline = None;
+            self.last_nav_dispatch = Some(Instant::now());
+            let asset_bytes = self.known_asset_bytes();
+            self.set_prefetch_window(generation, listing.clone(), index, asset_bytes);
             self.pending_decode = false;
             // Opening a folder: a failure may already be cached from prefetch
             // before the UI got to it, so keep skipping until one opens.
@@ -516,9 +627,38 @@ impl WinPicApp {
             self.request_redraw();
             return;
         }
-        self.pool
-            .set_window(generation, listing, index, PREFETCH_RADIUS);
+        // Rapid stepping: coalesce uncached targets. The index/title already
+        // moved above, but no decode is dispatched for intermediate images;
+        // `about_to_wait` wakes us at the deadline (pushed out by every
+        // further step) and `flush_deferred_navigation` dispatches only the
+        // image the burst stopped on, plus its neighbours. Decodes already
+        // running from the previous dispatch cannot be cancelled (the
+        // decoder has no token), but queued intermediate work never starts.
+        let now = Instant::now();
+        let rapid = self.auto_skip_remaining == 0
+            && self
+                .last_nav_dispatch
+                .is_some_and(|stamp| now.duration_since(stamp) < NAV_DISPATCH_THROTTLE);
+        if rapid {
+            self.deferred_nav_deadline = Some(now + NAV_DISPATCH_THROTTLE);
+            trace::log("navigation: rapid step coalesced (decode deferred)");
+            self.request_redraw();
+            return;
+        }
+        self.deferred_nav_deadline = None;
+        self.last_nav_dispatch = Some(now);
+        let asset_bytes = self.known_asset_bytes();
+        self.set_prefetch_window(generation, listing, index, asset_bytes);
         self.request_redraw();
+    }
+
+    /// Dispatches the pool window for the current index after a coalesced
+    /// rapid-navigation burst stopped. Reuses `navigate_to`, which applies
+    /// a meanwhile-cached asset or dispatches the final target's decode.
+    pub(super) fn flush_deferred_navigation(&mut self) {
+        self.deferred_nav_deadline = None;
+        let index = self.index;
+        self.navigate_to(index);
     }
 
     pub(super) fn navigate_relative(&mut self, delta: i32) {
@@ -620,6 +760,7 @@ impl WinPicApp {
             return;
         };
         let (width, height) = asset.dimensions();
+        let asset_bytes = asset.rgba_bytes();
         let upload_started = Instant::now();
         let upload_result = {
             let Some(render_ctx) = self.render_ctx.as_mut() else {
@@ -658,6 +799,18 @@ impl WinPicApp {
                 self.auto_skip_remaining = 0;
                 // Show the HUD briefly for a newly displayed image.
                 self.hud.notify_activity(Instant::now());
+
+                // Now that the true decoded size is known, re-assert the
+                // size-aware prefetch window under the same generation:
+                // queued neighbours outside a narrowed window are cancelled
+                // instead of decoding several oversized images in parallel.
+                // (On a cache hit `navigate_to` just set the same window, so
+                // this refresh is a no-op there.)
+                if let Some(listing) = self.directory.clone() {
+                    let generation = self.generation;
+                    let center = self.displayed_index;
+                    self.set_prefetch_window(generation, listing, center, asset_bytes);
+                }
 
                 let ready_ms = self.process_start.elapsed().as_secs_f64() * 1000.0;
                 let decode_ms = decode_time.as_secs_f64() * 1000.0;
@@ -748,9 +901,14 @@ impl WinPicApp {
                     .displayed_path
                     .as_deref()
                     .is_some_and(|displayed| paths_equal(displayed, &ready.path))
-                    && self.current_asset.is_some()
                     && self.camera.is_some()
                 {
+                    // GPU-only oversized image (CPU copy released): the
+                    // re-decode that produced this result must not resurrect
+                    // the CPU copy — drop the pool's freshly cached copy too.
+                    if self.current_asset.is_none() {
+                        self.pool.evict(&ready.path);
+                    }
                     self.pending_asset = None;
                     return;
                 }

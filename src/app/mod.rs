@@ -34,7 +34,7 @@ use crate::i18n::Strings;
 use crate::platform::single_instance::SingleInstance;
 use crate::platform::{shell, window_ext};
 use crate::render::context::{FrameOutcome, RenderContext};
-use crate::session::{self, DirectoryReconcile, PREFETCH_RADIUS, Playback};
+use crate::session::{self, DirectoryReconcile, Playback};
 use crate::thumbs::{ThumbEvent, ThumbnailService};
 use crate::trace;
 use crate::ui::filmstrip::{Filmstrip, FilmstripOutput, ThumbLookup};
@@ -54,6 +54,10 @@ const FILMSTRIP_WHEEL_STEP: f32 = 60.0;
 /// Upper bound on filmstrip thumbnails held in GPU textures (256 x 128x128x4
 /// is at most 16 MiB; the CPU LRU keeps the pixels for instant re-upload).
 const MAX_GPU_THUMB_TEXTURES: usize = 256;
+/// Rapid-navigation coalescing window: while the user keeps stepping within
+/// this interval, uncached targets do not dispatch a pool decode each time;
+/// only the target where the burst stops (plus its neighbours) is decoded.
+const NAV_DISPATCH_THROTTLE: Duration = Duration::from_millis(120);
 
 /// View transforms shared by the R/L/H/V keys and the HUD buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +242,15 @@ pub struct WinPicApp {
     /// Directory the listing/watcher belong to.
     directory_dir: Option<PathBuf>,
     index: usize,
+    /// Direction of the last index-changing navigation (`+1` / `-1`, default
+    /// `+1`); oversized images prefetch only the neighbour in this direction.
+    last_nav_dir: i32,
+    /// Last time a navigation dispatched its pool window (throttle anchor).
+    last_nav_dispatch: Option<Instant>,
+    /// Pending coalesced navigation: while rapid stepping continues, each
+    /// step only moves the index/title and pushes this deadline out; the
+    /// pool window for the final target is dispatched when it expires.
+    deferred_nav_deadline: Option<Instant>,
     scan_seq: u64,
     scan_target: Option<PathBuf>,
     scan_kind: ScanKind,
@@ -348,7 +361,11 @@ impl WinPicApp {
         // `EventLoopProxy` is `Send` but not `Sync` on Windows; the pool calls its
         // callback from several worker threads, so guard it with a mutex.
         let pool_proxy = std::sync::Mutex::new(proxy.clone());
-        let pool = AssetPool::new(PoolConfig::default(), move |event| {
+        let pool_config = PoolConfig {
+            capacity_bytes: config.effective_cache_capacity_bytes(),
+            ..PoolConfig::default()
+        };
+        let pool = AssetPool::new(pool_config, move |event| {
             let CacheEvent::Ready(ready) = event;
             if let Ok(proxy) = pool_proxy.lock() {
                 let _ = proxy.send_event(AppEvent::AssetReady(ready));
@@ -390,6 +407,9 @@ impl WinPicApp {
             directory: None,
             directory_dir: None,
             index: 0,
+            last_nav_dir: 1,
+            last_nav_dispatch: None,
+            deferred_nav_deadline: None,
             scan_seq: 0,
             scan_target: None,
             scan_kind: ScanKind::Idle,
@@ -1028,6 +1048,12 @@ impl WinPicApp {
             self.advance_playback(playback_now);
         }
 
+        // Stream the next chunk of a staged tile upload (the downscaled
+        // preview is already on screen); ~6 ms/frame keeps input responsive.
+        if !self.window_hidden() {
+            self.drive_staged_upload();
+        }
+
         // Advance the 120ms Fit <-> 1:1 transition, if any.
         let now = Instant::now();
         let dt = now.saturating_duration_since(self.last_frame_time);
@@ -1052,6 +1078,42 @@ impl WinPicApp {
             ));
         }
         self.was_animating = is_animating;
+
+        // Deferred egui: present the first image-only frame before creating
+        // the egui renderer (~50 ms of pipeline compilation), then redraw
+        // so the next frame builds the UI normally. The egui input/state
+        // are untouched this frame, so no texture deltas are produced or
+        // dropped; queued egui input simply applies next frame.
+        if self
+            .render_ctx
+            .as_ref()
+            .is_some_and(|ctx| ctx.wants_image_only_first_frame())
+        {
+            let outcome = {
+                let render_ctx = self.render_ctx.as_mut().expect("checked above");
+                render_ctx.render_image_only(self.camera.as_ref())
+            };
+            match outcome {
+                FrameOutcome::Presented => {
+                    if !self.first_frame_logged {
+                        self.first_frame_logged = true;
+                        trace::log(format!(
+                            "first frame with image presented {:.1} ms after process start (image-only; egui renderer deferred)",
+                            self.process_start.elapsed().as_secs_f64() * 1000.0
+                        ));
+                    }
+                    window.request_redraw();
+                }
+                FrameOutcome::Reconfigure => {
+                    if let Some(render_ctx) = &mut self.render_ctx {
+                        render_ctx.resize(window.inner_size());
+                    }
+                    window.request_redraw();
+                }
+                FrameOutcome::Skip => {}
+            }
+            return;
+        }
 
         let raw_input = {
             let Some(egui_state) = self.egui_state.as_mut() else {
@@ -1246,6 +1308,14 @@ impl WinPicApp {
             .as_ref()
             .is_some_and(|camera| camera.is_animating());
         if camera_animating {
+            window.request_redraw();
+        }
+        // Keep repainting while staged tiles are still streaming in.
+        if self
+            .render_ctx
+            .as_ref()
+            .is_some_and(|ctx| ctx.has_pending_upload())
+        {
             window.request_redraw();
         }
     }
@@ -1585,21 +1655,34 @@ impl ApplicationHandler<AppEvent> for WinPicApp {
         if hud_due_now {
             self.request_redraw();
         }
+        // A coalesced rapid-navigation burst that has stopped: dispatch the
+        // final target's decode now (and redraw to show its loading state).
+        let nav_due_now = self
+            .deferred_nav_deadline
+            .is_some_and(|deadline| deadline <= now);
+        if nav_due_now {
+            self.flush_deferred_navigation();
+        }
         // A deadline that already passed must not be handed back to the loop:
         // `WaitUntil(past)` would wake immediately and spin until the redraw is
         // serviced (or longer if the window is being throttled). The pending
         // redraw request drives the next frame instead.
-        if due_now || hud_due_now {
+        if due_now || hud_due_now || nav_due_now {
             event_loop.set_control_flow(ControlFlow::Wait);
             if self.pending_asset.is_some() && self.window.is_some() {
                 self.request_redraw();
             }
             return;
         }
-        let deadline = [playback_deadline, hud_deadline, toast_deadline]
-            .into_iter()
-            .flatten()
-            .min();
+        let deadline = [
+            playback_deadline,
+            hud_deadline,
+            toast_deadline,
+            self.deferred_nav_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         match deadline {
             Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
@@ -1666,9 +1749,10 @@ fn write_wallpaper_png(image: &crate::decoder::DecodedImage) -> Result<PathBuf, 
         "wallpaper-{}.png",
         (wallpaper_start_slot(&dir) + serial) % 2
     ));
+    let rgba = image.rgba_bytes();
     image::save_buffer_with_format(
         &path,
-        &image.rgba,
+        &rgba,
         image.width,
         image.height,
         image::ExtendedColorType::Rgba8,

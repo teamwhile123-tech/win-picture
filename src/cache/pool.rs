@@ -93,6 +93,10 @@ use crate::trace;
 
 use super::lru::ByteLru;
 
+/// Default ceiling for the estimated decoded bytes of concurrently running
+/// decodes (1 GiB). See [`PoolConfig::max_in_flight_bytes`].
+pub const DEFAULT_MAX_IN_FLIGHT_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// Configuration for an [`AssetPool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolConfig {
@@ -100,6 +104,14 @@ pub struct PoolConfig {
     pub workers: usize,
     /// Byte budget of the decoded-asset LRU; see [`AssetPool::capacity_bytes`].
     pub capacity_bytes: u64,
+    /// Ceiling for the summed estimated decoded size of the decodes running
+    /// right now. The estimate is the current image's decoded size handed to
+    /// [`AssetPool::set_window_extent`] with the window; when it is `0`
+    /// (unknown) or this limit is `0`, workers are bounded only by their
+    /// count. With a ~517 MiB estimate and the 1 GiB default at most one
+    /// oversized decode runs at a time, so four workers can never decode
+    /// four oversized images (and their transient second buffers) at once.
+    pub max_in_flight_bytes: u64,
 }
 
 impl Default for PoolConfig {
@@ -108,7 +120,8 @@ impl Default for PoolConfig {
     /// [`crate::memory::decode_worker_limit`]); the cache budget is derived
     /// from the physical memory as well (see
     /// [`crate::memory::cache_capacity_bytes`], twice the per-image decode
-    /// budget, 1 GiB ..= 4 GiB on supported platforms).
+    /// budget, capped at 1.5 GiB); the in-flight estimate ceiling defaults to
+    /// [`DEFAULT_MAX_IN_FLIGHT_BYTES`].
     fn default() -> Self {
         let cores = thread::available_parallelism()
             .map(|count| count.get())
@@ -117,6 +130,7 @@ impl Default for PoolConfig {
         Self {
             workers: crate::memory::decode_worker_limit(core_workers),
             capacity_bytes: crate::memory::cache_capacity_bytes(),
+            max_in_flight_bytes: DEFAULT_MAX_IN_FLIGHT_BYTES,
         }
     }
 }
@@ -173,16 +187,19 @@ impl AssetPool {
             state: Mutex::new(State {
                 lru: ByteLru::new(config.capacity_bytes),
                 failures: HashMap::new(),
+                decode_times: HashMap::new(),
                 window: Window::empty(0),
                 tasks: HashMap::new(),
                 queue: BinaryHeap::new(),
                 next_seq: 0,
                 shutdown: false,
+                running_estimated_bytes: 0,
             }),
             dispatch: Mutex::new(rx),
             tx: Mutex::new(tx),
             on_event: Arc::new(on_event),
             in_flight: AtomicUsize::new(0),
+            max_in_flight_bytes: config.max_in_flight_bytes,
         });
 
         let mut handles = Vec::with_capacity(workers);
@@ -229,6 +246,29 @@ impl AssetPool {
     /// on Windows entries that differ only in case or separator style are the
     /// same path and are decoded once, at the index closest to the center.
     pub fn set_window(&self, generation: u64, paths: Arc<[PathBuf]>, center: usize, radius: usize) {
+        self.set_window_extent(generation, paths, center, radius, radius, 0);
+    }
+
+    /// Like [`set_window`](AssetPool::set_window) but with an asymmetric
+    /// window: `backward` neighbours before `center` and `forward`
+    /// neighbours after it (each clamped to the listing).
+    ///
+    /// `estimated_asset_bytes` is the caller's best estimate of one decoded
+    /// asset's RGBA8 size in this window (typically the current image's
+    /// size, `0` when unknown). It drives the in-flight ceiling from
+    /// [`PoolConfig::max_in_flight_bytes`]: a queued job is only started
+    /// while the summed estimates of the running jobs stay below the
+    /// ceiling, so several workers cannot decode several oversized images
+    /// (each with a transient second buffer) at the same time.
+    pub fn set_window_extent(
+        &self,
+        generation: u64,
+        paths: Arc<[PathBuf]>,
+        center: usize,
+        backward: usize,
+        forward: usize,
+        estimated_asset_bytes: u64,
+    ) {
         let mut state = self
             .shared
             .state
@@ -237,7 +277,14 @@ impl AssetPool {
         if state.shutdown {
             return;
         }
-        let window = Window::new(generation, paths, center, radius);
+        let window = Window::new(
+            generation,
+            paths,
+            center,
+            backward,
+            forward,
+            estimated_asset_bytes,
+        );
 
         // Reconcile tasks that already exist. A running task whose path is
         // already in the LRU (for example because the caller inserted the
@@ -352,7 +399,43 @@ impl AssetPool {
         if drop_queued {
             state.tasks.remove(&key);
         }
-        let _ = state.lru.insert(key, asset, size);
+        let evicted = state.lru.insert(key, asset, size);
+        for (evicted_key, _) in evicted {
+            state.decode_times.remove(&evicted_key);
+        }
+    }
+
+    /// Removes `path` from the LRU (and forgets its recorded decode time),
+    /// returning true when an entry was present. Used when an oversized
+    /// image's CPU copy is released after its GPU upload completed: the
+    /// caller still holds (or drops) its own `Arc`, this only drops the
+    /// pool's cache reference. Never triggers a decode.
+    pub fn evict(&self, path: &Path) -> bool {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = PathKey::new(path);
+        let removed = state.lru.remove(key.as_path()).is_some();
+        if removed {
+            state.decode_times.remove(&key);
+        }
+        removed
+    }
+
+    /// Real decode duration recorded for `path` when its asset was decoded by
+    /// this pool and entered the LRU, so a cache hit can report the true
+    /// decode cost instead of `0`. `None` when the asset was inserted from
+    /// outside or has since been evicted. On Windows any spelling hits.
+    pub fn decode_time(&self, path: &Path) -> Option<Duration> {
+        let state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = PathKey::new(path);
+        state.decode_times.get(&key).copied()
     }
 
     /// Returns the remembered error message for `path`, if its last decode
@@ -524,6 +607,7 @@ impl Drop for AssetPool {
 // --------------------------------------------------------------------------- //
 
 struct Shared {
+    max_in_flight_bytes: u64,
     state: Mutex<State>,
     /// Receive end of the wake-up channel; a worker blocks on it while idle.
     /// Workers share the receiver behind a mutex so that one wake-up token
@@ -545,6 +629,14 @@ struct State {
     /// message that was reported. Such paths are not enqueued again until
     /// [`AssetPool::clear_failures`] or a successful [`AssetPool::insert`].
     failures: HashMap<PathKey, Arc<str>>,
+    /// Real decode duration per path, recorded when a pool decode lands in
+    /// the LRU (and pruned when the entry is evicted), so a later cache hit
+    /// can report the true decode cost instead of `0`.
+    decode_times: HashMap<PathKey, Duration>,
+    /// Summed estimated decoded bytes of the tasks currently running; see
+    /// [`PoolConfig::max_in_flight_bytes`]. Incremented when a job is popped
+    /// and decremented when its result is accepted/discarded.
+    running_estimated_bytes: u64,
     window: Window,
     /// Every queued or running task, keyed by normalized path (deduplication).
     tasks: HashMap<PathKey, Task>,
@@ -686,6 +778,9 @@ struct Job {
     /// Original spelling to decode, as it was in the window listing.
     path: PathBuf,
     seq: u64,
+    /// Estimated decoded bytes charged against the in-flight ceiling while
+    /// this job runs (the window estimate captured at pop time).
+    estimated_bytes: u64,
 }
 
 enum Pop {
@@ -713,7 +808,9 @@ struct Window {
     generation: u64,
     paths: Arc<[PathBuf]>,
     center: usize,
-    radius: usize,
+    /// Caller's estimate of one decoded asset's size in this window (`0` =
+    /// unknown); drives the in-flight ceiling in `next_job`.
+    estimated_asset_bytes: u64,
     lo: usize,
     hi: usize,
     /// Normalized path key -> index, restricted to the window. For duplicate
@@ -729,29 +826,36 @@ impl Window {
             generation,
             paths: Arc::from(Vec::<PathBuf>::new()),
             center: 0,
-            radius: 0,
+            estimated_asset_bytes: 0,
             lo: 0,
             hi: 0,
             index: HashMap::new(),
         }
     }
 
-    fn new(generation: u64, paths: Arc<[PathBuf]>, center: usize, radius: usize) -> Self {
+    fn new(
+        generation: u64,
+        paths: Arc<[PathBuf]>,
+        center: usize,
+        backward: usize,
+        forward: usize,
+        estimated_asset_bytes: u64,
+    ) -> Self {
         let len = paths.len();
         if len == 0 {
             return Self {
                 generation,
                 paths,
                 center: 0,
-                radius,
+                estimated_asset_bytes,
                 lo: 0,
                 hi: 0,
                 index: HashMap::new(),
             };
         }
         let center = center.min(len - 1);
-        let lo = center.saturating_sub(radius);
-        let hi = center.saturating_add(radius).min(len - 1);
+        let lo = center.saturating_sub(backward);
+        let hi = center.saturating_add(forward).min(len - 1);
         let mut index = HashMap::new();
         for &i in &priority_order(center, lo, hi) {
             index.entry(PathKey::new(&paths[i])).or_insert(i);
@@ -760,7 +864,7 @@ impl Window {
             generation,
             paths,
             center,
-            radius,
+            estimated_asset_bytes,
             lo,
             hi,
             index,
@@ -879,6 +983,14 @@ fn worker_loop(shared: Arc<Shared>) {
 
 /// Pops the highest-priority valid queued task, skipping stale heap entries and
 /// marking the task as running.
+///
+/// In-flight ceiling: when the summed estimates of the running jobs plus this
+/// job's estimate would exceed [`PoolConfig::max_in_flight_bytes`] (and at
+/// least one job is already running, so a single oversized decode is never
+/// blocked forever), the entry is pushed back and `Empty` is returned. The
+/// worker then blocks on the dispatch channel; whichever worker finishes the
+/// running decode loops back here and picks the job up, so progress never
+/// depends on an extra wake-up token.
 fn next_job(shared: &Shared) -> Pop {
     let mut state = shared
         .state
@@ -891,17 +1003,41 @@ fn next_job(shared: &Shared) -> Pop {
         let Some(entry) = state.queue.pop() else {
             return Pop::Empty;
         };
-        let Some(task) = state.tasks.get_mut(&entry.key) else {
-            continue;
-        };
-        if task.state != TaskState::Queued || task.seq != entry.seq || task.prio != entry.prio {
+        let valid = state.tasks.get(&entry.key).is_some_and(|task| {
+            task.state == TaskState::Queued && task.seq == entry.seq && task.prio == entry.prio
+        });
+        if !valid {
             continue;
         }
-        task.state = TaskState::Running;
+        let estimated_bytes = state.window.estimated_asset_bytes;
+        let limit = shared.max_in_flight_bytes;
+        if limit > 0
+            && estimated_bytes > 0
+            && state.running_estimated_bytes > 0
+            && state
+                .running_estimated_bytes
+                .saturating_add(estimated_bytes)
+                > limit
+        {
+            state.queue.push(entry);
+            return Pop::Empty;
+        }
+        let path = {
+            let task = state
+                .tasks
+                .get_mut(&entry.key)
+                .expect("task was validated above");
+            task.state = TaskState::Running;
+            task.path.clone()
+        };
+        state.running_estimated_bytes = state
+            .running_estimated_bytes
+            .saturating_add(estimated_bytes);
         return Pop::Job(Job {
             key: entry.key,
-            path: task.path.clone(),
+            path,
             seq: entry.seq,
+            estimated_bytes,
         });
     }
 }
@@ -918,6 +1054,11 @@ fn process_job(shared: &Shared, job: Job) {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Release this job's in-flight estimate first: every exit path below
+        // (shutdown, missing task, delivered/discarded result) passes here.
+        state.running_estimated_bytes = state
+            .running_estimated_bytes
+            .saturating_sub(job.estimated_bytes);
         if state.shutdown {
             return;
         }
@@ -941,7 +1082,11 @@ fn process_job(shared: &Shared, job: Job) {
                     let asset = Arc::new(asset);
                     let size = asset.byte_size();
                     state.failures.remove(&job.key);
-                    let _ = state.lru.insert(job.key.clone(), Arc::clone(&asset), size);
+                    let evicted = state.lru.insert(job.key.clone(), Arc::clone(&asset), size);
+                    for (evicted_key, _) in evicted {
+                        state.decode_times.remove(&evicted_key);
+                    }
+                    state.decode_times.insert(job.key.clone(), decode_time);
                     Ok(asset)
                 }
                 Ok(Err(err)) => {
@@ -1026,6 +1171,8 @@ mod tests {
         PoolConfig {
             workers,
             capacity_bytes,
+            // Unlimited here: scheduling tests must not depend on estimates.
+            max_in_flight_bytes: 0,
         }
     }
 
@@ -1288,9 +1435,14 @@ mod tests {
         assert!(config.workers <= 4, "workers must be capped at 4");
         assert_eq!(config.capacity_bytes, crate::memory::cache_capacity_bytes());
         assert!(
-            config.capacity_bytes >= crate::memory::decode_alloc_budget(),
-            "the cache must be able to hold the largest decodable image"
+            config.capacity_bytes >= crate::memory::MIN_DECODE_BUDGET_BYTES,
+            "the cache must hold at least a floor-budget image"
         );
+        assert!(
+            config.capacity_bytes <= crate::memory::MAX_CACHE_CAPACITY_BYTES,
+            "the default cache must stay within the 1.5 GiB cap"
+        );
+        assert_eq!(config.max_in_flight_bytes, DEFAULT_MAX_IN_FLIGHT_BYTES);
     }
 
     #[test]
@@ -1803,7 +1955,8 @@ mod tests {
         assert_eq!(ready[1].path, file.path);
         assert_eq!(ready[1].generation, 1);
         let asset = ready[1].result.as_ref().expect("fixed file must decode");
-        assert_eq!(asset.byte_size(), 8 * 8 * 4);
+        // Opaque BMP is stored as RGB8 (3 bytes/pixel).
+        assert_eq!(asset.byte_size(), 8 * 8 * 3);
         assert_eq!(pool.get_failure(&file.path), None);
         assert!(pool.get_cached(&file.path).is_some());
         pool.shutdown();
@@ -1873,10 +2026,11 @@ mod tests {
 
     #[test]
     fn lru_eviction_uses_asset_byte_size() {
-        // rgb.png 24 + rgba.png 24 + gray.png 12 + still.gif 32 = 92 bytes; adding
-        // rgb.bmp (24) exceeds the 100-byte budget and evicts the oldest entry.
+        // Storage sizes (opaque fixtures are RGB8): rgb.png 18 + rgba.png 24 +
+        // gray.png 9 + still.gif 24 = 75 bytes; adding rgb.bmp (18) exceeds the
+        // 80-byte budget and evicts the oldest entry.
         let events = Events::new();
-        let pool = AssetPool::new(config(1, 100), recorder(&events));
+        let pool = AssetPool::new(config(1, 80), recorder(&events));
         let paths = vec![
             fixture_path("rgb.png"),
             fixture_path("rgba.png"),
@@ -1890,11 +2044,11 @@ mod tests {
             .iter()
             .map(|event| event.result.as_ref().expect("ok").byte_size())
             .collect();
-        assert_eq!(sizes, vec![24, 24, 12, 32, 24]);
+        assert_eq!(sizes, vec![18, 24, 9, 24, 18]);
 
-        assert_eq!(pool.capacity_bytes(), 100);
+        assert_eq!(pool.capacity_bytes(), 80);
         assert_eq!(pool.cached_count(), 4);
-        assert_eq!(pool.cached_bytes(), 92);
+        assert_eq!(pool.cached_bytes(), 75);
         assert!(
             pool.get_cached(&paths[0]).is_none(),
             "the least recently used asset must be evicted"
@@ -1911,10 +2065,11 @@ mod tests {
 
     #[test]
     fn animated_assets_are_cached_by_total_frame_bytes() {
-        // anim.gif is 4x2 x 2 frames = 64 bytes, anim.webp is 4x3 x 2 frames = 96
-        // bytes, rgb.png is 3x2 x 1 frame = 24 bytes.
+        // Stored sizes (opaque frames are RGB8): anim.gif is 4x2 x 2 frames =
+        // 48 bytes, anim.webp is 4x3 x 2 frames = 72 bytes, rgb.png is 3x2 =
+        // 18 bytes.
         let events = Events::new();
-        let pool = AssetPool::new(config(1, 150), recorder(&events));
+        let pool = AssetPool::new(config(1, 120), recorder(&events));
         let rgb = fixture_path("rgb.png");
         let gif = fixture_path("anim.gif");
         let webp = fixture_path("anim.webp");
@@ -1930,28 +2085,31 @@ mod tests {
         let gif_asset = ready[1].result.as_ref().expect("anim.gif decodes");
         assert!(gif_asset.is_animated(), "anim.gif must decode as Animated");
         assert_eq!(gif_asset.frame_count(), 2);
-        assert_eq!(gif_asset.byte_size(), 64);
+        // Opaque GIF frames are stored as RGB8: 4x2x3 bytes/frame.
+        assert_eq!(gif_asset.byte_size(), 48);
+        assert_eq!(gif_asset.rgba_bytes(), 64);
         let webp_asset = ready[2].result.as_ref().expect("anim.webp decodes");
         assert!(
             webp_asset.is_animated(),
             "anim.webp must decode as Animated"
         );
         assert_eq!(webp_asset.frame_count(), 2);
-        assert_eq!(webp_asset.byte_size(), 96);
+        assert_eq!(webp_asset.byte_size(), 72);
+        assert_eq!(webp_asset.rgba_bytes(), 96);
 
-        // 24 + 64 = 88 fits, adding 96 needs 184 > 150: rgb.png (24) and then
-        // anim.gif (64) are evicted; only the 96-byte animation remains.
-        assert_eq!(pool.cached_count(), 1);
-        assert_eq!(pool.cached_bytes(), 96);
+        // 18 + 48 = 66 fits, adding 72 needs 138 > 120: rgb.png (18) is
+        // evicted; the 48-byte GIF and the 72-byte WebP animation remain.
+        assert_eq!(pool.cached_count(), 2);
+        assert_eq!(pool.cached_bytes(), 120);
         assert!(pool.get_cached(&rgb).is_none());
-        assert!(pool.get_cached(&gif).is_none());
+        assert!(pool.get_cached(&gif).is_some());
         let cached = pool.get_cached(&webp).expect("anim.webp must be cached");
         assert!(Arc::ptr_eq(&cached, webp_asset));
         assert_eq!(cached.frame_count(), 2);
 
-        // A 96-byte animation does not fit a 90-byte budget: Ready is still
+        // A 72-byte animation does not fit a 60-byte budget: Ready is still
         // emitted, but nothing is cached.
-        let tiny = AssetPool::new(config(1, 90), recorder(&events));
+        let tiny = AssetPool::new(config(1, 60), recorder(&events));
         tiny.set_window(1, window_of(std::slice::from_ref(&webp)), 0, 0);
         let ready = wait_settled(&tiny, &events, 4, TIMEOUT);
         assert_eq!(ready[3].path, webp);
@@ -1970,7 +2128,7 @@ mod tests {
         pool.set_window(1, window_of(std::slice::from_ref(&rgb)), 0, 0);
         let ready = wait_settled(&pool, &events, 1, TIMEOUT);
         let asset = ready[0].result.as_ref().expect("rgb.png decodes");
-        assert_eq!(asset.byte_size(), 24, "rgb.png is 3x2 RGBA");
+        assert_eq!(asset.byte_size(), 18, "rgb.png is 3x2 stored as RGB8");
         assert_eq!(pool.cached_count(), 0);
         assert_eq!(pool.cached_bytes(), 0);
         assert!(pool.get_cached(&rgb).is_none());
@@ -1987,35 +2145,35 @@ mod tests {
     fn insert_caches_asset_and_get_cached_refreshes_recency() {
         let events = Events::new();
         let pool = AssetPool::new(config(1, 60), recorder(&events));
-        let rgb = fixture_path("rgb.png"); // 24 bytes
-        let rgba = fixture_path("rgba.png"); // 24 bytes
-        let gray = fixture_path("gray.png"); // 12 bytes
-        let still = fixture_path("still.gif"); // 32 bytes
+        let rgb = fixture_path("rgb.png"); // 18 bytes stored (RGB8)
+        let rgba = fixture_path("rgba.png"); // 24 bytes stored (RGBA8)
+        let gray = fixture_path("gray.png"); // 9 bytes stored (RGB8)
+        let still = fixture_path("still.gif"); // 24 bytes stored (RGB8)
 
         for path in [&rgb, &rgba, &gray] {
             let asset = Arc::new(decode_asset_file(path).expect("fixture decodes"));
             pool.insert(path.clone(), asset);
         }
         assert_eq!(pool.cached_count(), 3);
-        assert_eq!(pool.cached_bytes(), 60);
+        assert_eq!(pool.cached_bytes(), 51);
         assert_eq!(pool.capacity_bytes(), 60);
 
         // Touch rgb.png so rgba.png becomes the least recently used entry.
         assert!(pool.get_cached(&rgb).is_some());
 
-        // 60 - 32 = 28 bytes must be freed: rgba.png (24) and gray.png (12) go,
-        // rgb.png (24) survives because get_cached refreshed it.
+        // Inserting still.gif (24) needs 15 bytes freed: rgba.png (24) goes,
+        // rgb.png (18) survives because get_cached refreshed it.
         let asset = Arc::new(decode_asset_file(&still).expect("fixture decodes"));
         pool.insert(still.clone(), asset);
-        assert_eq!(pool.cached_count(), 2);
-        assert_eq!(pool.cached_bytes(), 56);
+        assert_eq!(pool.cached_count(), 3);
+        assert_eq!(pool.cached_bytes(), 51);
         assert!(
             pool.get_cached(&rgb).is_some(),
             "refreshed entry must survive"
         );
         assert!(pool.get_cached(&still).is_some());
         assert!(pool.get_cached(&rgba).is_none());
-        assert!(pool.get_cached(&gray).is_none());
+        assert!(pool.get_cached(&gray).is_some());
         pool.shutdown();
     }
 

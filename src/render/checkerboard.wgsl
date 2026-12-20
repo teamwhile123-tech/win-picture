@@ -41,8 +41,7 @@ struct ImageUniforms {
     // Texture texels per source pixel (1.0 for full-resolution tiles).
     texel_scale: f32,
     _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
+    apron: vec2<f32>,
 };
 
 @group(0) @binding(0) var image_texture: texture_2d<f32>;
@@ -108,13 +107,19 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     // Source pixel coordinate (top-left origin).
     let source_px = vec2<f32>(us, vs) * uniforms.source_size;
-    // Only the part of the image covered by the bound texture is drawn.
+    // Only the core part of the image covered by the bound texture is drawn.
+    // `tile_origin` is the texture's top-left in source pixels (core origin
+    // minus the 1 px apron border, when present), so the core occupies
+    // [apron, apron + tile_size) in texture-local coordinates. The apron
+    // texels exist so mip/filter footprints near tile borders sample the
+    // true neighbouring pixels instead of clamped edge texels (no seams).
     let local = source_px - uniforms.tile_origin;
-    if (local.x < 0.0 || local.y < 0.0
-        || local.x >= uniforms.tile_size.x || local.y >= uniforms.tile_size.y) {
+    if (local.x < uniforms.apron.x || local.y < uniforms.apron.y
+        || local.x >= uniforms.apron.x + uniforms.tile_size.x
+        || local.y >= uniforms.apron.y + uniforms.tile_size.y) {
         discard;
     }
-    let local_uv = local / uniforms.tile_size;
+    let local_uv = local * uniforms.texel_scale / uniforms.tile_texels;
     var sampled: vec4<f32>;
 
     if (abs(uniforms.zoom - 1.0) < 0.0001) {

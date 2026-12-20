@@ -8,6 +8,8 @@
 /// Number of bins per channel (8-bit samples).
 pub const BINS: usize = 256;
 
+use crate::decoder::{DecodedImage, PixelStorage};
+
 /// Channel histograms of one image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Histogram {
@@ -40,15 +42,39 @@ impl Histogram {
             if pixel[3] == 0 {
                 continue;
             }
-            let (r, g, b) = (pixel[0], pixel[1], pixel[2]);
-            histogram.red[usize::from(r)] += 1;
-            histogram.green[usize::from(g)] += 1;
-            histogram.blue[usize::from(b)] += 1;
-            let luma = (299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b) + 500) / 1000;
-            histogram.luma[luma.min(255) as usize] += 1;
-            histogram.sampled += 1;
+            histogram.add_rgb(pixel[0], pixel[1], pixel[2]);
         }
         histogram
+    }
+
+    /// Computes the histogram directly from a decoded image's storage form,
+    /// without expanding opaque RGB8 images to a full RGBA8 buffer.
+    pub fn from_decoded(image: &DecodedImage) -> Self {
+        match &image.storage {
+            PixelStorage::Rgba(rgba) => Self::from_rgba(rgba),
+            PixelStorage::Rgb(rgb) => {
+                let mut histogram = Self {
+                    red: [0; BINS],
+                    green: [0; BINS],
+                    blue: [0; BINS],
+                    luma: [0; BINS],
+                    sampled: 0,
+                };
+                for pixel in rgb.as_chunks::<3>().0 {
+                    histogram.add_rgb(pixel[0], pixel[1], pixel[2]);
+                }
+                histogram
+            }
+        }
+    }
+
+    fn add_rgb(&mut self, r: u8, g: u8, b: u8) {
+        self.red[usize::from(r)] += 1;
+        self.green[usize::from(g)] += 1;
+        self.blue[usize::from(b)] += 1;
+        let luma = (299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b) + 500) / 1000;
+        self.luma[luma.min(255) as usize] += 1;
+        self.sampled += 1;
     }
 
     /// True when no pixel was sampled (empty image or all transparent).

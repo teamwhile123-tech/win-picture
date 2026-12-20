@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use qcms::{DataType, Intent, Profile, Transform};
 
-use crate::decoder::{AnimationFrame, DecodedImage};
+use crate::decoder::{AnimationFrame, DecodedImage, PixelStorage};
 
 /// Process-wide switch, initialised from `config.color_management` at startup.
 static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -143,6 +143,24 @@ pub fn convert_to_srgb(rgba: &mut [u8], profile: &[u8]) -> IccOutcome {
     IccOutcome::Converted
 }
 
+/// Converts tightly packed RGB8 pixels described by `profile` to sRGB in
+/// place (the opaque-storage counterpart of [`convert_to_srgb`]).
+pub fn convert_to_srgb_rgb(rgb: &mut [u8], profile: &[u8]) -> IccOutcome {
+    let Some(source) = Profile::new_from_slice(profile, false) else {
+        return IccOutcome::Unsupported;
+    };
+    if source.is_sRGB() || looks_like_srgb(profile) {
+        return IccOutcome::Srgb;
+    }
+    let target = Profile::new_sRGB();
+    let Some(transform) = Transform::new(&source, &target, DataType::RGB8, Intent::Perceptual)
+    else {
+        return IccOutcome::Unsupported;
+    };
+    transform.apply(rgb);
+    IccOutcome::Converted
+}
+
 /// Applies colour management to a freshly decoded image, if needed and
 /// enabled. Always consumes the embedded profile so a second call is a no-op.
 pub fn manage_image(image: &mut DecodedImage) {
@@ -155,7 +173,10 @@ pub fn manage_image(image: &mut DecodedImage) {
     if image.width == 0 || image.height == 0 {
         return;
     }
-    let outcome = convert_to_srgb(&mut image.rgba, &profile);
+    let outcome = match &mut image.storage {
+        PixelStorage::Rgb(rgb) => convert_to_srgb_rgb(rgb, &profile),
+        PixelStorage::Rgba(rgba) => convert_to_srgb(rgba, &profile),
+    };
     if outcome == IccOutcome::Converted && crate::trace::enabled() {
         crate::trace::log(format!(
             "icc: converted {}x{} from embedded profile to sRGB",
@@ -177,13 +198,25 @@ pub fn manage_frames(frames: &mut [AnimationFrame], profile: &[u8]) {
         return;
     }
     let target = Profile::new_sRGB();
-    let Some(transform) = Transform::new(&source, &target, DataType::RGBA8, Intent::Perceptual)
-    else {
+    let rgba_transform = Transform::new(&source, &target, DataType::RGBA8, Intent::Perceptual);
+    let rgb_transform = Transform::new(&source, &target, DataType::RGB8, Intent::Perceptual);
+    if rgba_transform.is_none() && rgb_transform.is_none() {
         return;
-    };
+    }
     let count = frames.len();
     for frame in frames {
-        transform.apply(&mut frame.image.rgba);
+        match &mut frame.image.storage {
+            PixelStorage::Rgba(rgba) => {
+                if let Some(transform) = &rgba_transform {
+                    transform.apply(rgba);
+                }
+            }
+            PixelStorage::Rgb(rgb) => {
+                if let Some(transform) = &rgb_transform {
+                    transform.apply(rgb);
+                }
+            }
+        }
         frame.image.icc_profile = None;
     }
     if crate::trace::enabled() {
@@ -288,22 +321,22 @@ mod tests {
         let mut image = DecodedImage::new(1, 1, pixels.clone()).with_icc_profile(Some(profile));
         manage_image(&mut image);
         assert!(image.icc_profile.is_none(), "profile must be consumed");
-        assert_eq!(image.rgba, expected);
+        assert_eq!(image.rgba_bytes().as_ref(), expected.as_slice());
         // Second call: no profile left, nothing changes.
-        let once = image.rgba.clone();
+        let once = image.rgba_bytes().into_owned();
         manage_image(&mut image);
-        assert_eq!(image.rgba, once);
+        assert_eq!(image.rgba_bytes().as_ref(), once.as_slice());
         // No profile: untouched.
         let mut plain = DecodedImage::new(1, 1, pixels.clone());
         manage_image(&mut plain);
-        assert_eq!(plain.rgba, pixels);
+        assert_eq!(plain.rgba_bytes().as_ref(), pixels.as_slice());
         // An sRGB profile is consumed without touching the pixels.
         let srgb = fixture("srgb.icc");
         pixels = vec![7, 8, 9, 255];
         let mut already = DecodedImage::new(1, 1, pixels.clone()).with_icc_profile(Some(srgb));
         manage_image(&mut already);
         assert!(already.icc_profile.is_none());
-        assert_eq!(already.rgba, pixels);
+        assert_eq!(already.rgba_bytes().as_ref(), pixels.as_slice());
     }
 
     /// Builds a minimal ICC container with one `desc` tag holding `tag_data`.

@@ -17,13 +17,30 @@ impl WinPicApp {
     }
 
     /// Current frame of the displayed image (for copy / wallpaper actions).
+    ///
+    /// For GPU-only oversized images (CPU copy released after upload) the
+    /// file is re-decoded synchronously on demand; this blocks the UI thread
+    /// for roughly one decode of that single image, which is acceptable for
+    /// an explicit user action (Ctrl+C / wallpaper).
     pub(super) fn displayed_frame(&self) -> Option<Arc<crate::decoder::DecodedImage>> {
-        let asset = self.current_asset.as_ref()?;
+        if let Some(asset) = self.current_asset.as_ref() {
+            let frame = self
+                .playback
+                .frame()
+                .min(asset.frame_count().saturating_sub(1));
+            return session::frame_image(asset, frame).map(|image| Arc::new(image.clone()));
+        }
+        let path = self.displayed_path.as_ref()?;
+        trace::log(format!(
+            "gpu-only: re-decoding {} on demand for pixel action",
+            path.display()
+        ));
+        let asset = crate::decoder::decode_asset_file(path).ok()?;
         let frame = self
             .playback
             .frame()
             .min(asset.frame_count().saturating_sub(1));
-        session::frame_image(asset, frame).map(|image| Arc::new(image.clone()))
+        session::frame_image(&asset, frame).map(|image| Arc::new(image.clone()))
     }
 
     pub(super) fn show_toast(&mut self, kind: ToastKind, text: impl Into<String>) {
@@ -44,11 +61,12 @@ impl WinPicApp {
             .map(|camera| camera.transform())
             .unwrap_or_default();
         let transformed = crate::ops::transform_image(&image, transform);
+        let transformed_rgba = transformed.rgba_bytes();
         match shell::copy_image_to_clipboard(
             self.hwnd(),
             transformed.width,
             transformed.height,
-            &transformed.rgba,
+            &transformed_rgba,
         ) {
             Ok(()) => {
                 trace::log(format!(
@@ -319,7 +337,7 @@ impl WinPicApp {
     /// Native right-click context menu; runs the chosen action.
     pub(super) fn show_context_menu(&mut self) {
         let hwnd = self.hwnd();
-        let has_image = self.current_asset.is_some();
+        let has_image = self.current_asset.is_some() || self.camera.is_some();
         let has_path = self.current_file.is_some();
         let retry_delete = self.delete_retry_path.as_ref().is_some_and(|retry| {
             self.current_file

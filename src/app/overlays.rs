@@ -122,11 +122,12 @@ impl WinPicApp {
             if self.thumb_textures[index].is_none()
                 && let Some(thumbnail) = self.thumbs.cached(&listing[index])
             {
+                let thumbnail_rgba = thumbnail.rgba_bytes();
                 let handle = self.egui_ctx.load_texture(
                     format!("winpic_thumb_{index}"),
                     egui::ColorImage::from_rgba_unmultiplied(
                         [thumbnail.width as usize, thumbnail.height as usize],
-                        &thumbnail.rgba,
+                        &thumbnail_rgba,
                     ),
                     egui::TextureOptions::LINEAR,
                 );
@@ -215,9 +216,22 @@ impl WinPicApp {
             .name("winpic-info".to_owned())
             .spawn(move || {
                 let exif = ExifSummary::from_path(&path);
-                let histogram = asset.and_then(|asset| {
-                    session::frame_image(&asset, frame)
-                        .map(|image| crate::histogram::Histogram::from_rgba(&image.rgba))
+                // GPU-only oversized images have no CPU asset; decode the
+                // file here on the worker thread for the histogram instead
+                // of blocking the UI thread.
+                let decoded;
+                let asset_ref = match &asset {
+                    Some(asset) => Some(asset),
+                    None => {
+                        decoded = crate::decoder::decode_asset_file(&path)
+                            .ok()
+                            .map(std::sync::Arc::new);
+                        decoded.as_ref()
+                    }
+                };
+                let histogram = asset_ref.and_then(|asset| {
+                    session::frame_image(asset, frame)
+                        .map(crate::histogram::Histogram::from_decoded)
                 });
                 let _ = proxy.send_event(AppEvent::InfoReady(Box::new(InfoReady {
                     token,
@@ -280,15 +294,20 @@ impl WinPicApp {
             .map(|ext| ext.to_ascii_uppercase())
             .unwrap_or_else(|| self.strings.info_unknown.to_owned());
         rows.push((self.strings.info_format.to_owned(), ext));
-        if let Some(asset) = self.current_asset.as_ref() {
-            let (width, height) = asset.dimensions();
+        let info_dims = self
+            .current_asset
+            .as_ref()
+            .map(|asset| asset.dimensions())
+            .or_else(|| self.camera.as_ref().map(|camera| camera.image_size()));
+        if let Some((width, height)) = info_dims {
             rows.push((
                 self.strings.info_size.to_owned(),
                 format!("{width} × {height}"),
             ));
+            let asset = self.current_asset.as_ref();
             rows.push((
                 self.strings.info_playback.to_owned(),
-                if !asset.is_animated() {
+                if !asset.is_some_and(|asset| asset.is_animated()) {
                     self.strings.info_static.to_owned()
                 } else if self.playback.is_playing() {
                     format!(
@@ -296,7 +315,7 @@ impl WinPicApp {
                         self.strings.info_animated,
                         self.strings.info_playing,
                         self.playback.frame() + 1,
-                        asset.frame_count()
+                        asset.map_or(1, |asset| asset.frame_count())
                     )
                 } else {
                     format!(
@@ -304,7 +323,7 @@ impl WinPicApp {
                         self.strings.info_animated,
                         self.strings.info_paused,
                         self.playback.frame() + 1,
-                        asset.frame_count()
+                        asset.map_or(1, |asset| asset.frame_count())
                     )
                 },
             ));
@@ -428,7 +447,10 @@ impl WinPicApp {
     /// while no image is displayed (placeholder / error pages draw no HUD).
     pub(super) fn hud_info(&self) -> Option<HudData> {
         let camera = self.camera.as_ref()?;
-        let asset = self.current_asset.as_ref()?;
+        // `current_asset` is `None` for GPU-only oversized images; the camera
+        // still knows the dimensions and such images are static by
+        // construction (only static images release their CPU copy).
+        let asset = self.current_asset.as_ref();
         let file_name = self
             .displayed_path
             .as_ref()
@@ -437,8 +459,8 @@ impl WinPicApp {
             .unwrap_or_default()
             .to_owned();
         let (image_w, image_h) = camera.image_size();
-        let animated = asset.is_animated();
-        let frame_count = asset.frame_count();
+        let animated = asset.is_some_and(|asset| asset.is_animated());
+        let frame_count = asset.map_or(1, |asset| asset.frame_count());
         let frame = animated.then(|| {
             let current = self.playback.frame().min(frame_count.saturating_sub(1));
             (current, frame_count)

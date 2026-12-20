@@ -41,12 +41,16 @@ fn assert_tight(image: &DecodedImage) {
     );
     let expected = DecodedImage::expected_rgba_len(image.width, image.height).unwrap();
     assert_eq!(
-        image.rgba.len(),
+        image.rgba_len() as usize,
         expected,
-        "rgba buffer must be tightly packed: {}x{} needs {expected} bytes, got {}",
+        "rgba-equivalent size must match dimensions: {}x{} needs {expected} bytes",
         image.width,
         image.height,
-        image.rgba.len()
+    );
+    assert_eq!(
+        image.storage_len() as usize,
+        image.width as usize * image.height as usize * image.channels(),
+        "storage buffer must be tightly packed"
     );
 }
 
@@ -227,7 +231,8 @@ fn jpeg_lossy_quadrants_decode_to_opaque_rgba() {
     assert_pixel_near(&image, 4, 2, RED, 40);
     assert_pixel_near(&image, 12, 6, BLUE, 40);
     // Opaque: every pixel has alpha 255.
-    assert!(image.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+    assert!(image.opaque, "JPEG decodes are opaque (RGB8 storage)");
+    assert!(image.is_rgb(), "opaque JPEG must use RGB8 storage");
 
     let from_file =
         decode_file(&fixture_path("photo.jpg")).expect("photo.jpg should decode from disk");
@@ -255,7 +260,7 @@ fn webp_lossy_decodes_to_opaque_rgba() {
     assert_pixel_near(&image, 12, 4, BLUE, 40);
     assert_pixel_near(&image, 4, 6, RED, 40);
     assert_pixel_near(&image, 12, 2, BLUE, 40);
-    assert!(image.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+    assert!(image.opaque, "lossy WebP (no alpha) is opaque");
 }
 
 #[test]
@@ -905,7 +910,9 @@ fn gif_animation_yields_all_frames_with_delays_and_netscape_loop_count() {
     assert_pixel(&frames[0].image, 0, 0, M2_RED);
     assert_pixel(&frames[1].image, 3, 2, M2_GREEN);
     assert_pixel(&frames[2].image, 2, 1, M2_BLUE);
-    assert_eq!(asset.byte_size(), 3 * 4 * 3 * 4);
+    // Opaque frames are stored as RGB8 (3 bytes/pixel); RGBA-equivalent is 144.
+    assert_eq!(asset.byte_size(), 3 * 4 * 3 * 3);
+    assert_eq!(asset.rgba_bytes(), 3 * 4 * 3 * 4);
     assert!(asset.is_animated());
 }
 
@@ -1347,7 +1354,7 @@ fn srgb_profile_leaves_pixels_byte_identical() {
     let tagged = decode_bytes(&color_fixture("icc_srgb.jpg")).expect("icc_srgb.jpg decodes");
     let plain = decode_bytes(&color_fixture("icc_srgb_plain.jpg")).expect("plain jpg decodes");
     assert_eq!((tagged.width, tagged.height), (64, 64));
-    assert_eq!(tagged.rgba, plain.rgba);
+    assert_eq!(tagged.rgba_bytes(), plain.rgba_bytes());
     assert!(tagged.icc_profile.is_none());
     assert!(plain.icc_profile.is_none());
 }

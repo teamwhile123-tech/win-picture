@@ -147,6 +147,15 @@ pub struct Config {
     /// display (default `true`). Images without a profile, and sRGB profiles,
     /// are left byte-identical. Set to `false` to show the raw pixel values.
     pub color_management: bool,
+    /// Optional override of the decoded-asset cache capacity, in MiB
+    /// (`cache_limit_mb`). `None` uses the physical-memory derived default
+    /// (see [`crate::memory::cache_capacity_bytes`], capped at 1.5 GiB).
+    pub cache_limit_mb: Option<u64>,
+    /// Optional override of the prefetch radius around the current image
+    /// (`prefetch_radius`); `0` disables neighbour prefetching. `None` uses
+    /// [`crate::session::PREFETCH_RADIUS`]. Large images always narrow the
+    /// effective window (see `session::prefetch_extent`).
+    pub prefetch_radius: Option<usize>,
 }
 
 impl Default for Config {
@@ -158,6 +167,8 @@ impl Default for Config {
             wheel: WheelMode::Zoom,
             // M5b: colour management is on by default.
             color_management: true,
+            cache_limit_mb: None,
+            prefetch_radius: None,
         }
     }
 }
@@ -275,6 +286,24 @@ impl Config {
         )
     }
 
+    /// Effective decoded-asset cache capacity in bytes: the `cache_limit_mb`
+    /// override when present, otherwise the physical-memory default from
+    /// [`crate::memory::cache_capacity_bytes`].
+    pub fn effective_cache_capacity_bytes(&self) -> u64 {
+        match self.cache_limit_mb {
+            Some(mb) => mb.saturating_mul(1024 * 1024),
+            None => crate::memory::cache_capacity_bytes(),
+        }
+    }
+
+    /// Effective base prefetch radius: the `prefetch_radius` override when
+    /// present, otherwise [`crate::session::PREFETCH_RADIUS`]. Large images
+    /// narrow this further at application time.
+    pub fn effective_prefetch_radius(&self) -> usize {
+        self.prefetch_radius
+            .unwrap_or(crate::session::PREFETCH_RADIUS)
+    }
+
     /// Returns the configuration file location: `%APPDATA%\WinPic\config.toml`.
     ///
     /// When `APPDATA` is unset or empty the Windows default
@@ -361,6 +390,14 @@ impl Config {
     /// Renders the configuration as the commented TOML template written by
     /// [`Config::save`]. Parsing the result strictly yields the same values.
     pub fn to_toml(self) -> String {
+        // Optional overrides are only written when set, so the default
+        // template stays free of assignments the user never asked for.
+        let cache_limit_line = self
+            .cache_limit_mb
+            .map_or_else(String::new, |mb| format!("cache_limit_mb = {mb}\n"));
+        let prefetch_radius_line = self.prefetch_radius.map_or_else(String::new, |radius| {
+            format!("prefetch_radius = {radius}\n")
+        });
         format!(
             concat!(
                 "# WinPic configuration\n",
@@ -394,12 +431,24 @@ impl Config {
                 "# (Display P3, Adobe RGB, ...) to sRGB before display. Images without\n",
                 "# a profile and sRGB profiles are left untouched.\n",
                 "color_management = {color_management}\n",
+                "\n",
+                "# Optional decoded-asset cache capacity in MiB. Omit for the\n",
+                "# automatic default (derived from physical memory, capped at\n",
+                "# 1536). Example: cache_limit_mb = 1024\n",
+                "{cache_limit_line}",
+                "\n",
+                "# Optional prefetch radius around the current image (0 disables\n",
+                "# neighbour prefetching; default 2). Large images always narrow\n",
+                "# the effective window. Example: prefetch_radius = 3\n",
+                "{prefetch_radius_line}",
             ),
             language = self.language.as_str(),
             theme = self.theme.as_str(),
             single_instance = self.single_instance,
             wheel = self.wheel.as_str(),
             color_management = self.color_management,
+            cache_limit_line = cache_limit_line,
+            prefetch_radius_line = prefetch_radius_line,
         )
     }
 }
@@ -472,6 +521,8 @@ enum Setting {
     SingleInstance,
     Wheel,
     ColorManagement,
+    CacheLimitMb,
+    PrefetchRadius,
 }
 
 /// Section currently active while walking the document. Only `[general]` (and
@@ -569,6 +620,14 @@ fn parse_document(input: &str) -> (Config, Vec<Issue>) {
                 .map(|single_instance| config.single_instance = single_instance),
             Setting::ColorManagement => parse_bool_value(value)
                 .map(|color_management| config.color_management = color_management),
+            // A cache limit of 0 MiB would retain nothing at all; treat it as
+            // invalid so the memory-derived default applies instead.
+            Setting::CacheLimitMb => parse_int_value(value)
+                .filter(|mb| *mb > 0)
+                .map(|mb| config.cache_limit_mb = Some(mb)),
+            Setting::PrefetchRadius => parse_int_value(value)
+                .and_then(|radius| usize::try_from(radius).ok())
+                .map(|radius| config.prefetch_radius = Some(radius)),
         };
         if applied.is_some() {
             seen.push((setting, line));
@@ -591,6 +650,8 @@ fn setting_for(normalized: &str) -> Option<Setting> {
         "single_instance" => Some(Setting::SingleInstance),
         "wheel" => Some(Setting::Wheel),
         "color_management" => Some(Setting::ColorManagement),
+        "cache_limit_mb" => Some(Setting::CacheLimitMb),
+        "prefetch_radius" => Some(Setting::PrefetchRadius),
         _ => None,
     }
 }
@@ -668,6 +729,12 @@ fn parse_bool_value(value: &str) -> Option<bool> {
     }
 }
 
+/// Parses a non-negative TOML integer, allowing `_` digit separators
+/// (`1_536`). Signs, fractions and trailing text are rejected.
+fn parse_int_value(value: &str) -> Option<u64> {
+    value.replace('_', "").parse::<u64>().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,6 +749,8 @@ mod tests {
             single_instance: true,
             wheel: WheelMode::Navigate,
             color_management: false,
+            cache_limit_mb: Some(1024),
+            prefetch_radius: Some(3),
         }
     }
 
@@ -709,6 +778,14 @@ mod tests {
         assert!(!config.single_instance);
         assert_eq!(config.wheel, WheelMode::Zoom);
         assert!(config.color_management, "colour management defaults on");
+        assert_eq!(
+            config.cache_limit_mb, None,
+            "cache limit defaults to automatic"
+        );
+        assert_eq!(
+            config.prefetch_radius, None,
+            "prefetch radius defaults to automatic"
+        );
     }
 
     #[test]
@@ -726,7 +803,7 @@ mod tests {
     #[test]
     fn parse_reads_every_setting() {
         let (config, warnings) = Config::parse(
-            "language = \"zh\"\ntheme = \"dark\"\nsingle_instance = true\nwheel = \"navigate\"\ncolor_management = false\n",
+            "language = \"zh\"\ntheme = \"dark\"\nsingle_instance = true\nwheel = \"navigate\"\ncolor_management = false\ncache_limit_mb = 1024\nprefetch_radius = 3\n",
         );
         assert_eq!(config, full_config());
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
@@ -753,6 +830,7 @@ mod tests {
                 single_instance: true,
                 wheel: WheelMode::Navigate,
                 color_management: true,
+                ..Config::default()
             }
         );
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
@@ -1041,6 +1119,7 @@ mod tests {
                                 single_instance,
                                 wheel,
                                 color_management,
+                                ..Config::default()
                             };
                             let text = config.to_toml();
                             let parsed =
@@ -1092,7 +1171,15 @@ mod tests {
             .replace("theme = \"auto\"", "theme = \"dark\"")
             .replace("single_instance = false", "single_instance = true")
             .replace("wheel = \"zoom\"", "wheel = \"navigate\"")
-            .replace("color_management = true", "color_management = false");
+            .replace("color_management = true", "color_management = false")
+            .replace(
+                "# 1536). Example: cache_limit_mb = 1024\n",
+                "cache_limit_mb = 1024\n",
+            )
+            .replace(
+                "# the effective window. Example: prefetch_radius = 3\n",
+                "prefetch_radius = 3\n",
+            );
         let (config, warnings) = Config::parse(&edited);
         assert_eq!(config, full_config());
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");

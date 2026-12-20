@@ -15,6 +15,37 @@ use crate::fs::paths_equal;
 /// index: `N -> N+1 -> N-1 -> N+2 -> N-2`.
 pub const PREFETCH_RADIUS: usize = 2;
 
+/// Decoded RGBA8 size above which the prefetch window narrows to ±1 (64 MiB).
+pub const PREFETCH_NORMAL_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Decoded RGBA8 size above which only the neighbour in the last navigation
+/// direction is prefetched (256 MiB). A 14256x9504 JPEG (~517 MiB) therefore
+/// keeps just `N` and `N + last_nav_dir`, instead of five ~517 MiB buffers.
+pub const PREFETCH_LARGE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Prefetch extent `(backward, forward)` around the current image.
+///
+/// `asset_bytes` is the decoded RGBA8 size of the current image (0 when
+/// unknown, treated as a normal image) and `base_radius` the configured
+/// radius (see [`PREFETCH_RADIUS`]). Normal images keep `±base_radius`,
+/// large images narrow to ±1, and oversized images prefetch only the single
+/// neighbour in the last navigation direction (`last_nav_dir < 0` means
+/// backwards, anything else forwards).
+pub fn prefetch_extent(asset_bytes: u64, base_radius: usize, last_nav_dir: i32) -> (usize, usize) {
+    if asset_bytes > PREFETCH_LARGE_MAX_BYTES {
+        if last_nav_dir < 0 {
+            (base_radius.min(1), 0)
+        } else {
+            (0, base_radius.min(1))
+        }
+    } else if asset_bytes > PREFETCH_NORMAL_MAX_BYTES {
+        let radius = base_radius.min(1);
+        (radius, radius)
+    } else {
+        (base_radius, base_radius)
+    }
+}
+
 /// What to do with the current image after a directory rescan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirectoryReconcile {
@@ -277,6 +308,23 @@ mod tests {
 
     fn ms(base: Instant, ms: u64) -> Instant {
         base + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn prefetch_extent_shrinks_with_image_size_and_direction() {
+        let mib = 1024 * 1024;
+        // Normal / unknown: full radius on both sides.
+        assert_eq!(prefetch_extent(0, 2, 1), (2, 2));
+        assert_eq!(prefetch_extent(64 * mib, 2, -1), (2, 2));
+        // Large: ±1 regardless of direction.
+        assert_eq!(prefetch_extent(64 * mib + 1, 2, 1), (1, 1));
+        assert_eq!(prefetch_extent(256 * mib, 2, -1), (1, 1));
+        // Oversized (14256x9504 RGBA ~517 MiB): only the navigation direction.
+        assert_eq!(prefetch_extent(256 * mib + 1, 2, 1), (0, 1));
+        assert_eq!(prefetch_extent(517 * mib, 2, -1), (1, 0));
+        // A configured radius of 0 disables prefetching at every size.
+        assert_eq!(prefetch_extent(517 * mib, 0, 1), (0, 0));
+        assert_eq!(prefetch_extent(mib, 0, 1), (0, 0));
     }
 
     #[test]

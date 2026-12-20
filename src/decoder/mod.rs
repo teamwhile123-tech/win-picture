@@ -103,26 +103,64 @@ const ZERO_DELAY_FALLBACK: Duration = Duration::from_millis(100);
 #[cfg(windows)]
 const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x7;
 
-/// A decoded, upright image as tightly packed RGBA8.
+/// Tightly packed pixel storage of a [`DecodedImage`].
 ///
-/// The buffer is `width * height * 4` bytes of *straight* (non-premultiplied)
-/// alpha, row-major, top-left origin, with EXIF orientation already applied.
-/// Samples are sRGB-encoded 8-bit values; no ICC/colour-space conversion is
-/// performed.
+/// Opaque images (JPEG, opaque PNG/BMP, ...) are kept as RGB8 — 25% smaller
+/// than RGBA8 in the CPU cache — and expanded to RGBA8 only per 2048-px GPU
+/// tile at upload time (a ~16 MiB temporary). Images with any transparency
+/// keep straight-alpha RGBA8.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PixelStorage {
+    /// Tightly packed RGB8 (`width * height * 3` bytes); implicitly opaque.
+    Rgb(Vec<u8>),
+    /// Tightly packed straight-alpha RGBA8 (`width * height * 4` bytes).
+    Rgba(Vec<u8>),
+}
+
+impl PixelStorage {
+    /// The stored bytes (RGB8 for [`PixelStorage::Rgb`], RGBA8 otherwise).
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Rgb(bytes) => bytes,
+            Self::Rgba(bytes) => bytes,
+        }
+    }
+
+    /// Bytes per pixel of the storage (3 or 4).
+    pub fn channels(&self) -> usize {
+        match self {
+            Self::Rgb(_) => 3,
+            Self::Rgba(_) => 4,
+        }
+    }
+
+    /// Stored byte length.
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+/// A decoded, upright image.
+///
+/// Pixels are row-major, top-left origin, straight (non-premultiplied) alpha
+/// where present, with EXIF orientation already applied. Opaque images store
+/// RGB8 (see [`PixelStorage`]); use [`DecodedImage::rgba_bytes`] when an
+/// RGBA8 view is required. Samples are sRGB-encoded 8-bit values; no
+/// ICC/colour-space conversion is performed here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedImage {
     /// Width in pixels after EXIF orientation has been applied.
     pub width: u32,
     /// Height in pixels after EXIF orientation has been applied.
     pub height: u32,
-    /// Tightly packed RGBA8 samples, `width * height * 4` bytes long.
-    pub rgba: Vec<u8>,
-    /// True when every pixel has alpha 255.
+    /// Tightly packed samples: RGB8 when opaque, straight-alpha RGBA8 otherwise.
+    pub storage: PixelStorage,
+    /// True when every pixel has alpha 255 (always true for RGB8 storage).
     ///
-    /// The render pipeline skips premultiplication and the temporary pixel
-    /// copy for opaque images, so the flag must be accurate. Decoders that
-    /// know the answer without looking (JPEG) set it directly; everything else
-    /// derives it from the alpha bytes in [`DecodedImage::new`].
+    /// The render pipeline skips premultiplication for opaque images, so the
+    /// flag must be accurate. Decoders that know the answer without looking
+    /// (JPEG) set it directly; everything else derives it from the alpha
+    /// bytes in [`DecodedImage::new`].
     pub opaque: bool,
     /// Raw ICC colour profile embedded in the source file, when present
     /// (M5b). `None` means the pixels are assumed to be sRGB. The decoder
@@ -132,18 +170,97 @@ pub struct DecodedImage {
 }
 
 impl DecodedImage {
-    /// Builds an image and derives [`DecodedImage::opaque`] from the alpha
-    /// bytes. Use this for images produced by resizing or pixel operations;
-    /// decoders that already know the image is opaque can build the struct
-    /// directly.
+    /// Builds an image from straight-alpha RGBA8 and derives
+    /// [`DecodedImage::opaque`] from the alpha bytes. Fully opaque buffers
+    /// are compacted in place to RGB8 storage (no extra allocation), so the
+    /// CPU cache retains 3 bytes per pixel for opaque images.
     pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        let mut rgba = rgba;
         let opaque = rgba_is_opaque(&rgba);
+        let storage = if opaque {
+            PixelStorage::Rgb(compact_rgba_to_rgb(&mut rgba))
+        } else {
+            PixelStorage::Rgba(rgba)
+        };
         Self {
             width,
             height,
-            rgba,
+            storage,
             opaque,
             icc_profile: None,
+        }
+    }
+
+    /// Builds an opaque image from tightly packed RGB8 (`width*height*3`).
+    pub fn from_rgb(width: u32, height: u32, rgb: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            storage: PixelStorage::Rgb(rgb),
+            opaque: true,
+            icc_profile: None,
+        }
+    }
+
+    /// Builds an image from straight-alpha RGBA8 with a known opacity flag
+    /// (skips the alpha scan; the caller must be certain).
+    pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>, opaque: bool) -> Self {
+        let storage = if opaque {
+            let mut rgba = rgba;
+            PixelStorage::Rgb(compact_rgba_to_rgb(&mut rgba))
+        } else {
+            PixelStorage::Rgba(rgba)
+        };
+        Self {
+            width,
+            height,
+            storage,
+            opaque,
+            icc_profile: None,
+        }
+    }
+
+    /// The stored bytes (RGB8 for opaque images, RGBA8 otherwise).
+    pub fn storage_bytes(&self) -> &[u8] {
+        self.storage.as_slice()
+    }
+
+    /// Bytes per pixel of the storage (3 for opaque RGB8, 4 otherwise).
+    pub fn channels(&self) -> usize {
+        self.storage.channels()
+    }
+
+    /// Stored byte length (what the CPU cache actually retains).
+    pub fn storage_len(&self) -> u64 {
+        self.storage.len() as u64
+    }
+
+    /// RGBA8 byte length implied by the dimensions (`width*height*4`),
+    /// regardless of storage. Used for size-tier decisions (prefetch window,
+    /// in-flight estimate) that are defined in RGBA terms.
+    pub fn rgba_len(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height) * 4
+    }
+
+    /// True when the storage is opaque RGB8.
+    #[allow(dead_code)] // Tests and diagnostics.
+    pub fn is_rgb(&self) -> bool {
+        matches!(self.storage, PixelStorage::Rgb(_))
+    }
+
+    /// RGBA8 view of the pixels: borrowed for RGBA storage, expanded into a
+    /// fresh buffer (alpha 255) for RGB storage. Callers on the GPU upload
+    /// path expand per tile instead of materialising the whole image.
+    pub fn rgba_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        match &self.storage {
+            PixelStorage::Rgba(bytes) => std::borrow::Cow::Borrowed(bytes),
+            PixelStorage::Rgb(rgb) => {
+                let mut rgba = Vec::with_capacity(rgb.len() / 3 * 4);
+                for pixel in rgb.as_chunks::<3>().0 {
+                    rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+                }
+                std::borrow::Cow::Owned(rgba)
+            }
         }
     }
 
@@ -152,6 +269,28 @@ impl DecodedImage {
         self.icc_profile = icc_profile;
         self
     }
+}
+
+/// Compacts a fully opaque RGBA8 buffer to RGB8 **in place** (the write
+/// index never overtakes the read index) and returns the truncated buffer.
+/// Any trailing partial pixel (length not a multiple of 4, which decoders
+/// never produce) is kept verbatim after the compacted pixels.
+fn compact_rgba_to_rgb(rgba: &mut Vec<u8>) -> Vec<u8> {
+    let pixel_count = rgba.len() / 4;
+    let tail_start = pixel_count * 4;
+    let tail: Vec<u8> = rgba[tail_start..].to_vec();
+    let mut write = 0usize;
+    for read in 0..pixel_count {
+        let src = read * 4;
+        let (r, g, b) = (rgba[src], rgba[src + 1], rgba[src + 2]);
+        rgba[write] = r;
+        rgba[write + 1] = g;
+        rgba[write + 2] = b;
+        write += 3;
+    }
+    rgba.truncate(write);
+    rgba.extend_from_slice(&tail);
+    std::mem::take(rgba)
 }
 
 /// Scans the alpha channel of a tightly packed RGBA8 buffer.
@@ -216,14 +355,25 @@ impl ImageAsset {
         }
     }
 
-    /// Total RGBA bytes held by all frames; used to account for the cache.
+    /// Total stored bytes held by all frames (RGB8 for opaque frames);
+    /// used to account for the CPU cache, which retains the storage form.
     pub fn byte_size(&self) -> u64 {
         match self {
-            Self::Static(image) => image.rgba.len() as u64,
-            Self::Animated { frames, .. } => frames
-                .iter()
-                .map(|frame| frame.image.rgba.len() as u64)
-                .sum(),
+            Self::Static(image) => image.storage_len(),
+            Self::Animated { frames, .. } => {
+                frames.iter().map(|frame| frame.image.storage_len()).sum()
+            }
+        }
+    }
+
+    /// Total RGBA8-equivalent bytes (`width*height*4` per frame), regardless
+    /// of storage. Used for size-tier decisions defined in RGBA terms.
+    pub fn rgba_bytes(&self) -> u64 {
+        match self {
+            Self::Static(image) => image.rgba_len(),
+            Self::Animated { frames, .. } => {
+                frames.iter().map(|frame| frame.image.rgba_len()).sum()
+            }
         }
     }
 
@@ -246,9 +396,14 @@ impl DecodedImage {
         if x >= self.width || y >= self.height {
             return None;
         }
-        let offset = (y as usize * self.width as usize + x as usize) * 4;
-        let px = self.rgba.get(offset..offset + 4)?;
-        Some([px[0], px[1], px[2], px[3]])
+        let channels = self.channels();
+        let offset = (y as usize * self.width as usize + x as usize) * channels;
+        let px = self.storage_bytes().get(offset..offset + channels)?;
+        if channels == 3 {
+            Some([px[0], px[1], px[2], 255])
+        } else {
+            Some([px[0], px[1], px[2], px[3]])
+        }
     }
 
     /// Number of bytes in the RGBA buffer implied by `width` and `height`.
@@ -642,30 +797,20 @@ fn decode_jpeg_thumbnail(bytes: &[u8], min_longest_side: u32) -> Result<DecodedI
     decoder
         .decode_scaled_into(scale, &mut rgb)
         .map_err(|err| map_zune_error(err, Some(width), Some(height)))?;
-    let mut rgba = Vec::with_capacity(out_w as usize * out_h as usize * 4);
-    for pixel in rgb.as_chunks::<3>().0 {
-        rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
-    }
-    let mut decoded = DecodedImage {
-        width: out_w,
-        height: out_h,
-        rgba,
-        opaque: true,
-        icc_profile,
-    };
     if orientation != Orientation::NoTransforms {
-        let profile = decoded.icc_profile.take();
-        let mut oriented = DynamicImage::ImageRgba8(image_to_rgba_buffer(decoded));
+        let buffer = image::ImageBuffer::from_raw(out_w, out_h, rgb)
+            .expect("zune scaled RGB buffer matches the scaled dimensions");
+        let mut oriented = DynamicImage::ImageRgb8(buffer);
         oriented.apply_orientation(orientation);
-        let buffer = oriented.into_rgba8();
-        decoded = DecodedImage {
-            width: buffer.width(),
-            height: buffer.height(),
-            rgba: buffer.into_raw(),
-            opaque: true,
-            icc_profile: profile,
-        };
+        let buffer = oriented.into_rgb8();
+        let (rot_w, rot_h) = (buffer.width(), buffer.height());
+        rgb = buffer.into_raw();
+        let mut decoded = DecodedImage::from_rgb(rot_w, rot_h, rgb).with_icc_profile(icc_profile);
+        validate_dimensions(decoded.width, decoded.height, Some(ImageFormat::Jpeg))?;
+        crate::color::manage_image(&mut decoded);
+        return Ok(decoded);
     }
+    let mut decoded = DecodedImage::from_rgb(out_w, out_h, rgb).with_icc_profile(icc_profile);
     validate_dimensions(decoded.width, decoded.height, Some(ImageFormat::Jpeg))?;
     crate::color::manage_image(&mut decoded);
     Ok(decoded)
@@ -897,12 +1042,12 @@ fn collect_animation_frames(
         }
         validate_dimensions(image.width, image.height, Some(probe.format))?;
         let expected = check_rgba_allocation(image.width, image.height)?;
-        if image.rgba.len() as u64 != expected {
+        if image.rgba_len() != expected {
             return Err(DecodeError::Image {
                 format: Some(probe.format),
                 message: format!(
-                    "animation frame is {} bytes but a {}x{} image requires {expected} bytes",
-                    image.rgba.len(),
+                    "animation frame is {} RGBA bytes but a {}x{} image requires {expected} bytes",
+                    image.rgba_len(),
                     image.width,
                     image.height
                 ),
@@ -947,9 +1092,10 @@ fn webp_orientation<D: ImageDecoder + ?Sized>(
         .unwrap_or(Orientation::NoTransforms))
 }
 
-/// Turns a decoded RGBA image into an owned buffer for orientation transforms.
+/// Turns a decoded image into an owned RGBA buffer for orientation transforms.
 fn image_to_rgba_buffer(image: DecodedImage) -> image::RgbaImage {
-    image::RgbaImage::from_raw(image.width, image.height, image.rgba)
+    let (width, height) = (image.width, image.height);
+    image::RgbaImage::from_raw(width, height, image.rgba_bytes().into_owned())
         .expect("decoder always produces a tightly packed RGBA buffer")
 }
 
@@ -1183,40 +1329,49 @@ pub fn decode_bytes(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
     // width and height, which is why the checks below run on the final size again.
     image.apply_orientation(orientation);
 
-    let rgba = image.into_rgba8();
-    let (out_width, out_height) = (rgba.width(), rgba.height());
+    let (out_width, out_height) = (image.width(), image.height());
     validate_dimensions(out_width, out_height, Some(format))?;
-    let expected_bytes = check_rgba_allocation(out_width, out_height)?;
-    let expected_len = usize::try_from(expected_bytes).map_err(|_| DecodeError::Alloc {
-        width: Some(out_width),
-        height: Some(out_height),
-        required_bytes: Some(expected_bytes),
-        limit_bytes: crate::memory::decode_alloc_budget(),
-    })?;
-    let raw = rgba.into_raw();
-    if raw.len() != expected_len {
-        return Err(DecodeError::Image {
-            format: Some(format),
-            message: format!(
-                "decoded RGBA buffer is {} bytes but a {out_width}x{out_height} image requires {expected_len} bytes",
-                raw.len()
-            ),
-        });
-    }
+    // The RGBA-equivalent size must fit the decode budget (checked before
+    // allocation above for the pre-orientation size; re-checked for the
+    // upright size, which has the same pixel count).
+    check_rgba_allocation(out_width, out_height)?;
 
-    // JPEG has no alpha channel, so the decoded RGBA buffer is always fully
-    // opaque and the render pipeline can skip the premultiply scan/copy.
-    let mut decoded = if format == ImageFormat::Jpeg {
-        DecodedImage {
-            width: out_width,
-            height: out_height,
-            rgba: raw,
-            opaque: true,
-            icc_profile,
+    // Keep the decoder's native storage when it has no alpha: RGB8 sources
+    // (JPEG, opaque PNG/BMP) stay RGB8 in the CPU cache and are expanded to
+    // RGBA8 per GPU tile at upload time, which also removes the transient
+    // "native RGB8 + full RGBA8" double buffer. Luma8 is expanded to RGB8.
+    // Everything else goes through RGBA8; `DecodedImage::new` compacts fully
+    // opaque results back to RGB8 in place.
+    let mut decoded = match image {
+        DynamicImage::ImageRgb8(buffer) => {
+            DecodedImage::from_rgb(out_width, out_height, buffer.into_raw())
         }
-    } else {
-        DecodedImage::new(out_width, out_height, raw).with_icc_profile(icc_profile)
-    };
+        DynamicImage::ImageLuma8(buffer) => {
+            let rgb = DynamicImage::ImageLuma8(buffer).into_rgb8();
+            DecodedImage::from_rgb(out_width, out_height, rgb.into_raw())
+        }
+        image => {
+            let rgba = image.into_rgba8();
+            let raw = rgba.into_raw();
+            let expected_len = (u64::from(out_width) * u64::from(out_height) * 4) as usize;
+            if raw.len() != expected_len {
+                return Err(DecodeError::Image {
+                    format: Some(format),
+                    message: format!(
+                        "decoded RGBA buffer is {} bytes but a {out_width}x{out_height} image requires {expected_len} bytes",
+                        raw.len()
+                    ),
+                });
+            }
+            if format == ImageFormat::Jpeg {
+                // JPEG has no alpha channel: the flag is known without a scan.
+                DecodedImage::from_rgba(out_width, out_height, raw, true)
+            } else {
+                DecodedImage::new(out_width, out_height, raw)
+            }
+        }
+    }
+    .with_icc_profile(icc_profile);
     // M5b: convert embedded non-sRGB ICC profiles to sRGB before the image is
     // cached. `opaque` is unaffected (only RGB values change).
     crate::color::manage_image(&mut decoded);

@@ -24,6 +24,7 @@ pub fn transform_image(image: &DecodedImage, transform: ViewTransform) -> Decode
     if width == 0 || height == 0 || out_w == 0 || out_h == 0 {
         return DecodedImage::new(out_w, out_h, rgba);
     }
+    let src_rgba = image.rgba_bytes();
     for dy in 0..out_h {
         for dx in 0..out_w {
             // Undo the horizontal mirror first (it was applied last).
@@ -41,7 +42,7 @@ pub fn transform_image(image: &DecodedImage, transform: ViewTransform) -> Decode
             };
             let src = (sy as usize * width as usize + sx as usize) * 4;
             let dst = (dy as usize * out_w as usize + dx as usize) * 4;
-            rgba[dst..dst + 4].copy_from_slice(&image.rgba[src..src + 4]);
+            rgba[dst..dst + 4].copy_from_slice(&src_rgba[src..src + 4]);
         }
     }
     DecodedImage::new(out_w, out_h, rgba)
@@ -84,20 +85,14 @@ mod tests {
     }
 
     fn pixel(image: &DecodedImage, x: u32, y: u32) -> [u8; 4] {
-        let i = (y as usize * image.width as usize + x as usize) * 4;
-        [
-            image.rgba[i],
-            image.rgba[i + 1],
-            image.rgba[i + 2],
-            image.rgba[i + 3],
-        ]
+        image.pixel(x, y).expect("pixel in bounds")
     }
 
     #[test]
     fn identity_copies_pixels() {
         let out = transform_image(&source(), ViewTransform::IDENTITY);
         assert_eq!((out.width, out.height), (2, 3));
-        assert_eq!(out.rgba, source().rgba);
+        assert_eq!(out.rgba_bytes(), source().rgba_bytes());
     }
 
     #[test]

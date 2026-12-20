@@ -82,7 +82,8 @@ pub fn resize_rgba(src: &DecodedImage, dst_w: u32, dst_h: u32) -> Result<Decoded
     let options = ResizeOptions::new()
         .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
         .use_alpha(!src.opaque);
-    let resized = match ImageRef::new(src.width, src.height, &src.rgba, PixelType::U8x4) {
+    let src_rgba = src.rgba_bytes();
+    let resized = match ImageRef::new(src.width, src.height, &src_rgba, PixelType::U8x4) {
         Ok(source) => resizer.resize(&source, &mut dst, &options),
         Err(_) => {
             // `ImageRef` requires the buffer to be aligned like U8x4. A Vec<u8>
@@ -90,7 +91,7 @@ pub fn resize_rgba(src: &DecodedImage, dst_w: u32, dst_h: u32) -> Result<Decoded
             // the type system; copy through a u32 buffer when it is not.
             let mut aligned = vec![0u32; src.width as usize * src.height as usize];
             let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut aligned);
-            bytes.copy_from_slice(&src.rgba);
+            bytes.copy_from_slice(&src_rgba);
             let source = ImageRef::new(src.width, src.height, bytes, PixelType::U8x4)
                 .map_err(|err| format!("thumbnail source rejected: {err}"))?;
             resizer.resize(&source, &mut dst, &options)
@@ -403,7 +404,7 @@ fn worker_loop(shared: Arc<Shared>) {
                 match &result {
                     Ok(thumbnail) => {
                         state.failures.remove(&item.key);
-                        let size = thumbnail.rgba.len() as u64;
+                        let size = thumbnail.storage_len();
                         let _ = state
                             .lru
                             .insert(item.key.clone(), Arc::clone(thumbnail), size);
@@ -501,7 +502,7 @@ mod tests {
         let source = decode_file(&fixture("photo.jpg")).unwrap();
         let resized = resize_rgba(&source, 8, 4).unwrap();
         assert_eq!((resized.width, resized.height), (8, 4));
-        assert_eq!(resized.rgba.len(), 8 * 4 * 4);
+        assert_eq!(resized.rgba_len(), 8 * 4 * 4);
         assert!(resized.opaque, "a JPEG thumbnail stays opaque");
     }
 
@@ -511,7 +512,7 @@ mod tests {
         assert!(!source.opaque);
         let resized = resize_rgba(&source, 6, 4).unwrap();
         assert_eq!((resized.width, resized.height), (6, 4));
-        assert_eq!(resized.rgba.len(), 6 * 4 * 4);
+        assert_eq!(resized.rgba_len(), 6 * 4 * 4);
         // At least one source pixel is fully transparent; the downscale must
         // keep a non-opaque pixel rather than flattening the alpha channel.
         assert!(!resized.opaque);
@@ -529,7 +530,7 @@ mod tests {
         let source = decode_file(&fixture("rgb.png")).unwrap();
         let thumbnail = generate_thumbnail(&source, 128).unwrap();
         assert_eq!((thumbnail.width, thumbnail.height), (3, 2));
-        assert_eq!(thumbnail.rgba, source.rgba);
+        assert_eq!(thumbnail.rgba_bytes(), source.rgba_bytes());
     }
 
     #[test]
@@ -549,9 +550,10 @@ mod tests {
         let thumbnail = events[0].result.as_ref().expect("thumbnail should succeed");
         assert_eq!((thumbnail.width, thumbnail.height), (8, 4));
         let cached = service.cached(&photo).expect("thumbnail should be cached");
-        assert_eq!(cached.rgba, thumbnail.rgba);
+        assert_eq!(cached.rgba_bytes(), thumbnail.rgba_bytes());
         assert_eq!(service.cached_count(), 1);
-        assert_eq!(service.cached_bytes(), 8 * 4 * 4);
+        // Opaque thumbnails are stored as RGB8 (3 bytes/pixel).
+        assert_eq!(service.cached_bytes(), 8 * 4 * 3);
     }
 
     #[test]
@@ -588,9 +590,9 @@ mod tests {
 
     #[test]
     fn lru_evicts_the_least_recently_used_thumbnail() {
-        // photo.jpg (16x8) at max side 8 -> 8x4 = 128 bytes.
-        // rgb.png (3x2) -> 3x2 = 24 bytes. Capacity 140 keeps only one of them.
-        let (service, rx) = service(8, 140);
+        // photo.jpg (16x8) at max side 8 -> 8x4 stored RGB8 = 96 bytes.
+        // rgb.png (3x2) -> 3x2 stored RGB8 = 18 bytes. Capacity 100 keeps one.
+        let (service, rx) = service(8, 100);
         let photo = fixture("photo.jpg");
         let rgb = fixture("rgb.png");
         service.set_window(vec![photo.clone(), rgb.clone()]);
@@ -601,7 +603,7 @@ mod tests {
             service.cached(&photo).is_none(),
             "the first thumbnail should have been evicted by the second"
         );
-        assert_eq!(service.cached_bytes(), 3 * 2 * 4);
+        assert_eq!(service.cached_bytes(), 3 * 2 * 3);
     }
 
     #[test]

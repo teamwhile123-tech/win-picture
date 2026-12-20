@@ -11,13 +11,14 @@
 //! data is copied or re-uploaded when the transform changes.
 
 use std::fmt;
+use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
 
 use std::borrow::Cow;
 
 use crate::camera::{Camera2D, Point};
-use crate::decoder::DecodedImage;
+use crate::decoder::{DecodedImage, PixelStorage};
 
 /// Checkerboard cell edge length in physical screen pixels.
 pub const CHECKER_CELL_SIZE_PX: f32 = 8.0;
@@ -99,7 +100,12 @@ struct ImageUniforms {
     tile_texels: [f32; 2],
     /// Texture texels per source pixel (1.0 for full-resolution tiles).
     texel_scale: f32,
-    _pad: [f32; 3],
+    _pad0: f32,
+    /// Apron (overlap border) width in source pixels on the left/top of the
+    /// core tile, included in the texture before the core region:
+    /// `tile_origin` is the texture origin (core origin minus apron), the
+    /// core occupies `[apron, apron + tile_size)` in texture-local coords.
+    apron: [f32; 2],
 }
 
 const _: () = assert!(std::mem::size_of::<ImageUniforms>() == 96);
@@ -158,31 +164,136 @@ pub fn tile_grid(width: u32, height: u32) -> Vec<(u32, u32, u32, u32)> {
     tiles
 }
 
-/// Copies the source rectangle `(x, y, w, h)` out of `image` and premultiplies
-/// it when the image has transparency. Fully opaque full-image requests borrow
-/// the decoded buffer directly (zero copy, unchanged since M4).
+/// Texture rectangle for a core tile `(x, y, w, h)`: the rectangle expanded
+/// by a 1 px apron on every side that has a neighbour inside the image.
+/// Returns `(tex_x, tex_y, tex_w, tex_h)` in source pixels; the apron offsets
+/// are `(x - tex_x, y - tex_y)`. Edge tiles have no apron on the image border.
+pub fn tile_texel_rect(
+    image_w: u32,
+    image_h: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+) -> (u32, u32, u32, u32) {
+    let left = u32::from(x > 0);
+    let top = u32::from(y > 0);
+    let right = u32::from(x + w < image_w);
+    let bottom = u32::from(y + h < image_h);
+    (x - left, y - top, w + left + right, h + top + bottom)
+}
+
+/// Copies the source rectangle `(tx, ty, tw, th)` out of `image` as RGBA8,
+/// premultiplying when the image has transparency.
+fn rect_pixels<'a>(image: &'a DecodedImage, x: u32, y: u32, w: u32, h: u32) -> Cow<'a, [u8]> {
+    match &image.storage {
+        PixelStorage::Rgba(bytes) => {
+            let full = x == 0 && y == 0 && w == image.width && h == image.height;
+            if full && image.opaque {
+                return Cow::Borrowed(bytes);
+            }
+            let row_bytes = w as usize * 4;
+            let mut pixels = Vec::with_capacity(row_bytes * h as usize);
+            for row in y..y + h {
+                let start = (row as usize * image.width as usize + x as usize) * 4;
+                pixels.extend_from_slice(&bytes[start..start + row_bytes]);
+            }
+            if !image.opaque {
+                premultiply_rgba(&mut pixels);
+            }
+            Cow::Owned(pixels)
+        }
+        PixelStorage::Rgb(bytes) => {
+            // Expand this tile only (at most ~16 MiB); alpha is implicit 255
+            // and opaque images need no premultiplication.
+            let mut pixels = Vec::with_capacity(w as usize * h as usize * 4);
+            let src_row = w as usize * 3;
+            for row in y..y + h {
+                let start = (row as usize * image.width as usize + x as usize) * 3;
+                for pixel in bytes[start..start + src_row].as_chunks::<3>().0 {
+                    pixels.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+                }
+            }
+            Cow::Owned(pixels)
+        }
+    }
+}
+
+/// Copies the core tile rectangle `(x, y, w, h)` out of `image` as RGBA8.
+#[cfg(test)]
 fn tile_pixels<'a>(image: &'a DecodedImage, x: u32, y: u32, w: u32, h: u32) -> Cow<'a, [u8]> {
-    let full = x == 0 && y == 0 && w == image.width && h == image.height;
-    if full && image.opaque {
-        return Cow::Borrowed(&image.rgba);
+    rect_pixels(image, x, y, w, h)
+}
+
+/// Copies the *texture* rectangle for a core tile (core plus its 1 px apron)
+/// as RGBA8. Returns the pixels and the apron offset `(left, top)` in source
+/// pixels (the core starts at that offset inside the texture).
+fn tile_texture_pixels(
+    image: &DecodedImage,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+) -> (std::borrow::Cow<'_, [u8]>, u32, u32, u32, u32) {
+    let (tx, ty, tw, th) = tile_texel_rect(image.width, image.height, x, y, w, h);
+    let pixels = rect_pixels(image, tx, ty, tw, th);
+    (pixels, x - tx, y - ty, tw, th)
+}
+
+/// Downscale factor (a power of two) for the staged-upload preview: the
+/// largest factor whose preview still fits one `TILE_SIZE` texture.
+pub fn preview_factor(width: u32, height: u32) -> u32 {
+    let mut factor = 1u32;
+    while factor < 512
+        && (width.div_ceil(factor) > TILE_SIZE || height.div_ceil(factor) > TILE_SIZE)
+    {
+        factor *= 2;
     }
-    let row_bytes = w as usize * 4;
-    let mut pixels = Vec::with_capacity(row_bytes * h as usize);
-    for row in y..y + h {
-        let start = (row as usize * image.width as usize + x as usize) * 4;
-        pixels.extend_from_slice(&image.rgba[start..start + row_bytes]);
+    factor
+}
+
+/// Point-sampled preview pixels (block centers) as premultiplied RGBA8, at
+/// `preview_factor` reduction. Only used for the first presented frame(s) of
+/// a tiled image while the full tiles stream in.
+fn decimate_preview(image: &DecodedImage, factor: u32) -> (Vec<u8>, u32, u32) {
+    let factor = factor.max(1);
+    let out_w = image.width.div_ceil(factor);
+    let out_h = image.height.div_ceil(factor);
+    let mut pixels = Vec::with_capacity(out_w as usize * out_h as usize * 4);
+    for oy in 0..out_h {
+        let sy = (oy * factor + factor / 2).min(image.height.saturating_sub(1));
+        for ox in 0..out_w {
+            let sx = (ox * factor + factor / 2).min(image.width.saturating_sub(1));
+            let mut px = image.pixel(sx, sy).unwrap_or([0, 0, 0, 255]);
+            if !image.opaque {
+                let alpha = u32::from(px[3]);
+                if alpha < 255 {
+                    for channel in &mut px[..3] {
+                        *channel = ((u32::from(*channel) * alpha + 127) / 255) as u8;
+                    }
+                }
+            }
+            pixels.extend_from_slice(&px);
+        }
     }
-    if !image.opaque {
-        premultiply_rgba(&mut pixels);
-    }
-    Cow::Owned(pixels)
+    (pixels, out_w, out_h)
 }
 
 /// One GPU texture: either the whole image (normal path) or one tile of an
 /// oversized image.
 struct GpuTile {
+    /// Core tile origin in source pixels (excludes the apron).
     origin: (u32, u32),
+    /// Core tile size in source pixels (excludes the apron).
     size: (u32, u32),
+    /// Apron included before the core, in source pixels (left, top).
+    apron: (u32, u32),
+    /// Texture dimensions in texels (core plus apron; preview-sized for the
+    /// staged preview tile).
+    texels: (u32, u32),
+    /// False while a staged upload has created the texture but not yet
+    /// written its pixels (see `ImagePipeline::upload_pending_tiles`).
+    uploaded: bool,
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     uniform_buffer: wgpu::Buffer,
@@ -198,6 +309,9 @@ pub struct GpuImage {
     width: u32,
     height: u32,
     tiles: Vec<GpuTile>,
+    /// Downscaled whole-image preview shown while `tiles` are still being
+    /// uploaded (staged path). Dropped once every tile is uploaded.
+    preview: Option<GpuTile>,
 }
 
 impl GpuImage {
@@ -215,6 +329,11 @@ impl GpuImage {
     #[allow(dead_code)] // Diagnostics and tests.
     pub fn tile_count(&self) -> usize {
         self.tiles.len()
+    }
+
+    /// True while a staged upload still has tiles without pixel data.
+    pub fn has_pending_tiles(&self) -> bool {
+        self.tiles.iter().any(|tile| !tile.uploaded)
     }
 }
 
@@ -407,17 +526,18 @@ impl ImagePipeline {
         TILE_SIZE.min(self.max_texture_dimension_2d).max(1)
     }
 
-    /// Creates one texture (with its mip chain), bind group and uniform buffer.
+    /// Creates one texture (with its mip chain), bind group and uniform
+    /// buffer, without writing any pixels yet (see `write_tile_data`).
     #[allow(clippy::too_many_arguments)]
     fn create_tile(
         &self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        pixels: &[u8],
         origin: (u32, u32),
         size: (u32, u32),
+        apron: (u32, u32),
+        texels: (u32, u32),
     ) -> GpuTile {
-        let (width, height) = size;
+        let (width, height) = texels;
         let mip_count = mip_count_for(width, height);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("winpic_image_texture"),
@@ -435,10 +555,6 @@ impl ImagePipeline {
                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
-        write_tile(queue, &texture, pixels, width, height);
-        if mip_count > 1 {
-            self.generate_mipmaps(device, queue, &texture, mip_count);
-        }
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("winpic_image_uniform_buffer"),
@@ -471,13 +587,53 @@ impl ImagePipeline {
         GpuTile {
             origin,
             size,
+            apron,
+            texels,
+            uploaded: false,
             texture,
             bind_group,
             uniform_buffer,
         }
     }
 
-    /// Uploads the decoded RGBA8 pixels, builds the mip chain on the GPU and
+    /// Validates dimensions and storage length of a decoded image.
+    fn validate_storage(image: &DecodedImage) -> Result<(u32, u32), ImageUploadError> {
+        let (width, height) = (image.width, image.height);
+        if width == 0 || height == 0 {
+            return Err(ImageUploadError::EmptyImage);
+        }
+        let texels = width as u64 * height as u64;
+        let _ = texels
+            .checked_mul(4)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or(ImageUploadError::DimensionOverflow { width, height })?;
+        let expected_storage = (texels * image.channels() as u64) as usize;
+        if image.storage_len() as usize != expected_storage {
+            return Err(ImageUploadError::BufferSizeMismatch {
+                expected: expected_storage,
+                actual: image.storage_len() as usize,
+            });
+        }
+        Ok((width, height))
+    }
+
+    /// Writes RGBA `pixels` (texel-sized) into `tile`, marks it uploaded and
+    /// queues its mip chain into `mip_jobs` for one batched submit.
+    fn write_tile_data(
+        tile: &mut GpuTile,
+        queue: &wgpu::Queue,
+        pixels: &[u8],
+        mip_jobs: &mut Vec<(wgpu::Texture, u32)>,
+    ) {
+        write_tile(queue, &tile.texture, pixels, tile.texels.0, tile.texels.1);
+        tile.uploaded = true;
+        let mip_count = mip_count_for(tile.texels.0, tile.texels.1);
+        if mip_count > 1 {
+            mip_jobs.push((tile.texture.clone(), mip_count));
+        }
+    }
+
+    /// Uploads the decoded pixels, builds the mip chain on the GPU and
     /// returns the resources needed to draw the image.
     ///
     /// Images within the GPU texture limit become a single texture (the M1–M5a
@@ -489,37 +645,50 @@ impl ImagePipeline {
         queue: &wgpu::Queue,
         image: &DecodedImage,
     ) -> Result<GpuImage, ImageUploadError> {
-        let width = image.width;
-        let height = image.height;
-        if width == 0 || height == 0 {
-            return Err(ImageUploadError::EmptyImage);
-        }
-        let texels = width as u64 * height as u64;
-        let expected_bytes = texels
-            .checked_mul(4)
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or(ImageUploadError::DimensionOverflow { width, height })?;
-        if image.rgba.len() != expected_bytes {
-            return Err(ImageUploadError::BufferSizeMismatch {
-                expected: expected_bytes,
-                actual: image.rgba.len(),
-            });
-        }
+        let (width, height) = Self::validate_storage(image)?;
         let tile_size = self.tile_size();
         let rects = if tile_size == TILE_SIZE {
             tile_grid(width, height)
         } else {
             tile_rects(width, height, tile_size)
         };
-        let mut tiles = Vec::new();
+        let trace_on = crate::trace::enabled();
+        let started = Instant::now();
+        let mut copy_time = Duration::ZERO;
+        let mut write_time = Duration::ZERO;
+        let mut mip_jobs: Vec<(wgpu::Texture, u32)> = Vec::new();
+        let mut tiles = Vec::with_capacity(rects.len());
         for (x, y, w, h) in rects {
-            let pixels = tile_pixels(image, x, y, w, h);
-            tiles.push(self.create_tile(device, queue, &pixels, (x, y), (w, h)));
+            let t = Instant::now();
+            let (pixels, ax, ay, tw, th) = tile_texture_pixels(image, x, y, w, h);
+            copy_time += t.elapsed();
+            let mut tile = self.create_tile(device, (x, y), (w, h), (ax, ay), (tw, th));
+            let t = Instant::now();
+            Self::write_tile_data(&mut tile, queue, &pixels, &mut mip_jobs);
+            write_time += t.elapsed();
+            tiles.push(tile);
+        }
+        // One encoder + one submit for every tile's mip chain (previously
+        // one submit per tile: 35 submits for a 14256x9504 image).
+        let t = Instant::now();
+        self.generate_mipmaps_batch(device, queue, &mip_jobs);
+        let mip_time = t.elapsed();
+        if trace_on {
+            crate::trace::log(format!(
+                "upload breakdown: {width}x{height} ({} tile(s)): copy/expand {:.1} ms, write_texture {:.1} ms, mipmaps [{}, 1 submit] {:.1} ms, total {:.1} ms",
+                tiles.len(),
+                copy_time.as_secs_f64() * 1000.0,
+                write_time.as_secs_f64() * 1000.0,
+                mip_jobs.len(),
+                mip_time.as_secs_f64() * 1000.0,
+                started.elapsed().as_secs_f64() * 1000.0,
+            ));
         }
         Ok(GpuImage {
             width,
             height,
             tiles,
+            preview: None,
         })
     }
 
@@ -533,94 +702,221 @@ impl ImagePipeline {
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        image: &GpuImage,
+        image: &mut GpuImage,
         frame: &DecodedImage,
     ) -> Result<(), ImageUploadError> {
         if frame.width != image.width || frame.height != image.height {
             return Err(ImageUploadError::BufferSizeMismatch {
                 expected: image.width as usize * image.height as usize * 4,
-                actual: frame.rgba.len(),
+                actual: frame.storage_len() as usize,
             });
         }
         let width = frame.width;
         let height = frame.height;
-        let expected_bytes = width as u64 * height as u64 * 4;
-        if frame.rgba.len() as u64 != expected_bytes {
+        let expected_storage = width as u64 * height as u64 * frame.channels() as u64;
+        if frame.storage_len() != expected_storage {
             return Err(ImageUploadError::BufferSizeMismatch {
-                expected: expected_bytes as usize,
-                actual: frame.rgba.len(),
+                expected: expected_storage as usize,
+                actual: frame.storage_len() as usize,
             });
         }
-        for tile in &image.tiles {
+        let mut mip_jobs: Vec<(wgpu::Texture, u32)> = Vec::new();
+        if let Some(preview) = &mut image.preview {
+            let factor = preview_factor(width, height);
+            let (pixels, _, _) = decimate_preview(frame, factor);
+            Self::write_tile_data(preview, queue, &pixels, &mut mip_jobs);
+        }
+        for tile in &mut image.tiles {
             let (x, y) = tile.origin;
             let (w, h) = tile.size;
-            let pixels = tile_pixels(frame, x, y, w, h);
-            write_tile(queue, &tile.texture, &pixels, w, h);
-            let mip_count = mip_count_for(w, h);
-            if mip_count > 1 {
-                self.generate_mipmaps(device, queue, &tile.texture, mip_count);
-            }
+            let (pixels, _, _, _, _) = tile_texture_pixels(frame, x, y, w, h);
+            Self::write_tile_data(tile, queue, &pixels, &mut mip_jobs);
         }
+        self.generate_mipmaps_batch(device, queue, &mip_jobs);
         Ok(())
     }
 
-    /// Builds the whole mip chain with one linear blit pass per level.
-    fn generate_mipmaps(
+    /// Staged upload for tiled images: creates all tile textures empty plus
+    /// one downscaled whole-image preview (uploaded immediately, with its
+    /// mip chain), so the first frame can be presented in a few ms instead
+    /// of after uploading every full-resolution tile. Call
+    /// [`upload_pending_tiles`](Self::upload_pending_tiles) on subsequent
+    /// frames to stream the full tiles in; the preview is drawn underneath
+    /// until then. Returns a single-tile image unchanged via [`upload`] when
+    /// the image fits one tile.
+    pub fn upload_auto(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        texture: &wgpu::Texture,
-        mip_count: u32,
+        image: &DecodedImage,
+    ) -> Result<GpuImage, ImageUploadError> {
+        let (width, height) = Self::validate_storage(image)?;
+        let tile_size = self.tile_size();
+        let rects = if tile_size == TILE_SIZE {
+            tile_grid(width, height)
+        } else {
+            tile_rects(width, height, tile_size)
+        };
+        if rects.len() <= 1 {
+            return self.upload(device, queue, image);
+        }
+        let trace_on = crate::trace::enabled();
+        let started = Instant::now();
+        let factor = preview_factor(width, height);
+        let (preview_pixels, pw, ph) = decimate_preview(image, factor);
+        let mut mip_jobs: Vec<(wgpu::Texture, u32)> = Vec::new();
+        let mut preview = self.create_tile(device, (0, 0), (width, height), (0, 0), (pw, ph));
+        Self::write_tile_data(&mut preview, queue, &preview_pixels, &mut mip_jobs);
+        self.generate_mipmaps_batch(device, queue, &mip_jobs);
+        let mut tiles = Vec::with_capacity(rects.len());
+        for (x, y, w, h) in rects {
+            let (tx, ty, tw, th) = tile_texel_rect(width, height, x, y, w, h);
+            tiles.push(self.create_tile(device, (x, y), (w, h), (x - tx, y - ty), (tw, th)));
+        }
+        if trace_on {
+            crate::trace::log(format!(
+                "staged upload: {width}x{height} preview {pw}x{ph} (factor {factor}) in {:.1} ms; {} full tiles pending",
+                started.elapsed().as_secs_f64() * 1000.0,
+                tiles.len()
+            ));
+        }
+        Ok(GpuImage {
+            width,
+            height,
+            tiles,
+            preview: Some(preview),
+        })
+    }
+
+    /// Uploads pending staged tiles from `source` until `budget` elapses
+    /// (always at least one tile), prioritising tiles intersecting the
+    /// viewport. The mip chains of the uploaded tiles are built with one
+    /// batched submit. Returns true when every tile is uploaded (the preview
+    /// is then dropped). Frame budget keeps the UI thread responsive while
+    /// the preview stays on screen underneath.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_pending_tiles(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &DecodedImage,
+        image: &mut GpuImage,
+        camera: Option<&Camera2D>,
+        viewport: (u32, u32),
+        budget: Duration,
+    ) -> bool {
+        if source.width != image.width || source.height != image.height {
+            return !image.has_pending_tiles();
+        }
+        let trace_on = crate::trace::enabled();
+        let started = Instant::now();
+        let mut order: Vec<usize> = image
+            .tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, tile)| !tile.uploaded)
+            .map(|(index, _)| index)
+            .collect();
+        if let Some(camera) = camera {
+            // Visible tiles first; stable sort keeps grid order within groups.
+            order.sort_by_key(|&index| {
+                !tile_intersects_viewport(&image.tiles[index], camera, viewport)
+            });
+        }
+        let pending_total = order.len();
+        let mut mip_jobs: Vec<(wgpu::Texture, u32)> = Vec::new();
+        let mut uploaded_now = 0usize;
+        for index in order {
+            let tile = &mut image.tiles[index];
+            let (x, y) = tile.origin;
+            let (w, h) = tile.size;
+            let (pixels, _, _, _, _) = tile_texture_pixels(source, x, y, w, h);
+            Self::write_tile_data(tile, queue, &pixels, &mut mip_jobs);
+            uploaded_now += 1;
+            if started.elapsed() >= budget {
+                break;
+            }
+        }
+        let t = Instant::now();
+        self.generate_mipmaps_batch(device, queue, &mip_jobs);
+        let complete = !image.has_pending_tiles();
+        if complete {
+            image.preview = None;
+        }
+        if trace_on && uploaded_now > 0 {
+            crate::trace::log(format!(
+                "staged upload chunk: {uploaded_now}/{pending_total} tiles, mipmaps {:.1} ms, chunk total {:.1} ms, remaining {}",
+                t.elapsed().as_secs_f64() * 1000.0,
+                started.elapsed().as_secs_f64() * 1000.0,
+                image.tiles.iter().filter(|tile| !tile.uploaded).count()
+            ));
+        }
+        complete
+    }
+
+    /// Builds the mip chains of many textures with one linear blit pass per
+    /// level per texture, all recorded into a **single** command encoder and
+    /// submitted once. (Previously every tile submitted separately.)
+    fn generate_mipmaps_batch(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        jobs: &[(wgpu::Texture, u32)],
     ) {
+        if jobs.is_empty() {
+            return;
+        }
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("winpic_mipmap_encoder"),
         });
-        for level in 1..mip_count {
-            let source_view = texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("winpic_mip_source_view"),
-                base_mip_level: level - 1,
-                mip_level_count: Some(1),
-                ..Default::default()
-            });
-            let target_view = texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("winpic_mip_target_view"),
-                base_mip_level: level,
-                mip_level_count: Some(1),
-                ..Default::default()
-            });
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("winpic_mip_bind_group"),
-                layout: &self.mip_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&source_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                    },
-                ],
-            });
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("winpic_mipmap_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.mip_pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.draw(0..3, 0..1);
+        for (texture, mip_count) in jobs {
+            for level in 1..*mip_count {
+                let source_view = texture.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("winpic_mip_source_view"),
+                    base_mip_level: level - 1,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                });
+                let target_view = texture.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("winpic_mip_target_view"),
+                    base_mip_level: level,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                });
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("winpic_mip_bind_group"),
+                    layout: &self.mip_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&source_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                        },
+                    ],
+                });
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("winpic_mipmap_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.mip_pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
         }
         queue.submit(Some(encoder.finish()));
     }
@@ -650,26 +946,40 @@ impl ImagePipeline {
         // review P3): a 32768 x 32768 image is 256 tiles, and at high zoom
         // most of them are outside the viewport. `draw` uses the very same
         // culling predicate, so a skipped tile is never sampled with stale
-        // values.
+        // values. Not-yet-uploaded staged tiles are skipped too (the
+        // preview tile underneath is drawn instead).
+        let make_uniforms = |tile: &GpuTile, texel_scale: f32| ImageUniforms {
+            center: [center.x as f32, center.y as f32],
+            zoom: camera.zoom() as f32,
+            checker_size: CHECKER_CELL_SIZE_PX,
+            display_size: [display.0 as f32, display.1 as f32],
+            viewport_size: [viewport.0 as f32, viewport.1 as f32],
+            transform: [rotation as f32, flipped, 0.0, 0.0],
+            source_size: [source_w as f32, source_h as f32],
+            tile_origin: [
+                tile.origin.0.saturating_sub(tile.apron.0) as f32,
+                tile.origin.1.saturating_sub(tile.apron.1) as f32,
+            ],
+            tile_size: [tile.size.0 as f32, tile.size.1 as f32],
+            tile_texels: [tile.texels.0 as f32, tile.texels.1 as f32],
+            texel_scale,
+            _pad0: 0.0,
+            apron: [tile.apron.0 as f32, tile.apron.1 as f32],
+        };
+        if let Some(preview) = &image.preview {
+            let scale = preview.texels.0 as f32 / source_w.max(1) as f32;
+            let uniforms = make_uniforms(preview, scale);
+            queue.write_buffer(&preview.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        }
         let tiled = image.tiles.len() > 1;
         for tile in &image.tiles {
+            if !tile.uploaded {
+                continue;
+            }
             if tiled && !tile_intersects_viewport(tile, camera, viewport) {
                 continue;
             }
-            let uniforms = ImageUniforms {
-                center: [center.x as f32, center.y as f32],
-                zoom: camera.zoom() as f32,
-                checker_size: CHECKER_CELL_SIZE_PX,
-                display_size: [display.0 as f32, display.1 as f32],
-                viewport_size: [viewport.0 as f32, viewport.1 as f32],
-                transform: [rotation as f32, flipped, 0.0, 0.0],
-                source_size: [source_w as f32, source_h as f32],
-                tile_origin: [tile.origin.0 as f32, tile.origin.1 as f32],
-                tile_size: [tile.size.0 as f32, tile.size.1 as f32],
-                tile_texels: [tile.size.0 as f32, tile.size.1 as f32],
-                texel_scale: 1.0,
-                _pad: [0.0; 3],
-            };
+            let uniforms = make_uniforms(tile, 1.0);
             queue.write_buffer(&tile.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         }
     }
@@ -684,8 +994,17 @@ impl ImagePipeline {
         viewport: (u32, u32),
     ) {
         pass.set_pipeline(&self.pipeline);
+        // Staged preview first (whole image, downscaled), then the
+        // full-resolution tiles that have been uploaded so far on top.
+        if let Some(preview) = &image.preview {
+            pass.set_bind_group(0, &preview.bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
         let tiled = image.tiles.len() > 1;
         for tile in &image.tiles {
+            if !tile.uploaded {
+                continue;
+            }
             if tiled && !tile_intersects_viewport(tile, camera, viewport) {
                 continue;
             }
@@ -910,19 +1229,84 @@ mod tests {
         assert_eq!(part.len(), 3 * 2 * 4);
         // (2,1) has odd sum -> alpha 128; premultiplied red = 20*128/255 = 10.
         assert_eq!(&part[0..4], &[10, 10, 0, 128]);
-        // Opaque image: full request borrows the buffer without copying.
-        let opaque = DecodedImage {
-            width: 2,
-            height: 2,
-            rgba: vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255],
-            opaque: true,
-            icc_profile: None,
-        };
-        let borrowed = tile_pixels(&opaque, 0, 0, 2, 2);
-        assert!(matches!(borrowed, Cow::Borrowed(_)));
+        // Opaque image: stored as RGB8, full request expands it back to RGBA8.
+        let opaque = DecodedImage::from_rgb(2, 2, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        let expanded = tile_pixels(&opaque, 0, 0, 2, 2);
+        assert_eq!(
+            &*expanded,
+            &[1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]
+        );
         // Opaque sub-rect is copied but left unpremultiplied.
         let sub = tile_pixels(&opaque, 1, 0, 1, 2);
         assert_eq!(&*sub, &[4, 5, 6, 255, 10, 11, 12, 255]);
+    }
+
+    #[test]
+    fn tile_texel_rect_adds_one_pixel_apron_only_towards_neighbours() {
+        // Interior tile: apron on all four sides.
+        assert_eq!(
+            tile_texel_rect(6144, 6144, 2048, 2048, 2048, 2048),
+            (2047, 2047, 2050, 2050)
+        );
+        // Top-left corner tile: no apron on the image border sides.
+        assert_eq!(
+            tile_texel_rect(6144, 4096, 0, 0, 2048, 2048),
+            (0, 0, 2049, 2049)
+        );
+        // Bottom-right edge tile (clipped core): apron left/top/right only where a neighbour exists.
+        assert_eq!(
+            tile_texel_rect(5000, 3000, 4096, 2048, 904, 952),
+            (4095, 2047, 905, 953)
+        );
+        // Single-tile image: no apron anywhere.
+        assert_eq!(tile_texel_rect(800, 600, 0, 0, 800, 600), (0, 0, 800, 600));
+    }
+
+    #[test]
+    fn tile_texture_pixels_includes_the_apron_border() {
+        // 4x3 RGB image where every pixel encodes its coordinates (r=x, g=y).
+        let mut rgb = Vec::new();
+        for y in 0..3u8 {
+            for x in 0..4u8 {
+                rgb.extend_from_slice(&[x, y, 0]);
+            }
+        }
+        let image = DecodedImage::from_rgb(4, 3, rgb);
+        // Core tile (1,1,2,1): texel rect starts at (0,0) with size 4x3
+        // (right neighbour x=3 exists, bottom row y=2 exists).
+        let (pixels, ax, ay, tw, th) = tile_texture_pixels(&image, 1, 1, 2, 1);
+        assert_eq!((ax, ay, tw, th), (1, 1, 4, 3));
+        assert_eq!(pixels.len(), 4 * 3 * 4);
+        // Texture pixel (0,0) is the apron corner = source (0,0).
+        assert_eq!(&pixels[0..4], &[0, 0, 0, 255]);
+        // Texture pixel (1,1) is the core origin = source (1,1).
+        let core = (4 + 1) * 4;
+        assert_eq!(&pixels[core..core + 4], &[1, 1, 0, 255]);
+        // Texture pixel (3,2) is the bottom-right apron = source (3,2).
+        let br = (2 * 4 + 3) * 4;
+        assert_eq!(&pixels[br..br + 4], &[3, 2, 0, 255]);
+    }
+
+    #[test]
+    fn preview_factor_and_decimation() {
+        assert_eq!(preview_factor(800, 600), 1);
+        assert_eq!(preview_factor(2048, 2048), 1);
+        assert_eq!(preview_factor(4096, 100), 2);
+        assert_eq!(preview_factor(14256, 9504), 8);
+        // 4x4 -> factor 2 -> 2x2 sampled at block centers (1,1),(3,1),(1,3),(3,3).
+        let mut rgb = Vec::new();
+        for y in 0..4u8 {
+            for x in 0..4u8 {
+                rgb.extend_from_slice(&[x, y, 0]);
+            }
+        }
+        let image = DecodedImage::from_rgb(4, 4, rgb);
+        let (pixels, w, h) = decimate_preview(&image, 2);
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(
+            pixels,
+            vec![1, 1, 0, 255, 3, 1, 0, 255, 1, 3, 0, 255, 3, 3, 0, 255,]
+        );
     }
 
     #[test]

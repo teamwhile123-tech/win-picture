@@ -13,10 +13,13 @@
 //!   (2 GiB). A 64 GiB desktop with ~36 GiB free gets the 2 GiB cap; a
 //!   16 GiB machine with 8 GiB free also gets 2 GiB; an 8 GiB machine with
 //!   6 GiB free gets 1 GiB; a low-memory machine keeps the 512 MiB floor.
-//! * **Asset cache**: twice the decode budget, but never more than half of
-//!   the available memory and never less than the decode budget. The cache
-//!   can therefore hold the whole five-image prefetch window of the largest
-//!   decodable images when memory allows.
+//! * **Asset cache**: twice the decode budget, but capped at
+//!   [`MAX_CACHE_CAPACITY_BYTES`] (1.5 GiB) and at half of the available
+//!   memory. The cap keeps several simultaneously open windows (one process
+//!   each) from each holding multiple GiB of decoded pixels; the dynamic
+//!   prefetch window (see `session::prefetch_extent`) additionally shrinks
+//!   the neighbourhood around very large images. An image larger than the
+//!   cache is still decoded and displayed, it is just not retained.
 //! * **Decode workers**: charged `3 * budget` of available memory each (a
 //!   maximum-size decode transiently needs up to twice its budget for the
 //!   native and RGBA8 buffers), never below one worker and never above the
@@ -42,6 +45,16 @@ pub const MIN_DECODE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 /// bytes per pixel this allows up to 536,870,912 pixels (for example
 /// 23200 x 23200). The hard dimension cap of 32768 px per side still applies.
 pub const MAX_DECODE_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Maximum default asset-cache capacity (1.5 GiB).
+///
+/// The dynamic default ([`cache_capacity_for`]) never exceeds this even on
+/// machines with enough RAM for a 4 GiB cache: with the default five-image
+/// prefetch window replaced by the size-aware window, 1.5 GiB holds the
+/// current image plus its prefetched neighbours for all realistic series,
+/// and bounds the per-process retained pixels when several windows are open.
+/// A user-supplied `cache_limit_mb` in `config.toml` may override it.
+pub const MAX_CACHE_CAPACITY_BYTES: u64 = 1536 * 1024 * 1024;
 
 /// Physical memory reported by the operating system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -102,17 +115,20 @@ pub fn decode_budget_for(memory: Option<PhysicalMemory>) -> u64 {
 
 /// Pure policy: default asset-cache capacity for a physical-memory snapshot.
 ///
-/// Twice the decode budget, capped at half of the available memory and never
-/// below the decode budget (so the largest decodable image always fits).
+/// Twice the decode budget, capped at half of the available memory and at
+/// [`MAX_CACHE_CAPACITY_BYTES`] (1.5 GiB), and never below the decode budget
+/// unless that budget itself exceeds the cap (a 2 GiB-budget machine gets a
+/// 1.5 GiB cache; the largest images are then displayed but not retained).
 pub fn cache_capacity_for(memory: Option<PhysicalMemory>) -> u64 {
     let budget = decode_budget_for(memory);
     let doubled = budget.saturating_mul(2);
-    match memory {
-        Some(memory) if memory.available_bytes > 0 => {
-            doubled.min(memory.available_bytes / 2).max(budget)
-        }
+    let capped = match memory {
+        Some(memory) if memory.available_bytes > 0 => doubled.min(memory.available_bytes / 2),
         _ => doubled,
-    }
+    };
+    capped
+        .min(MAX_CACHE_CAPACITY_BYTES)
+        .max(budget.min(MAX_CACHE_CAPACITY_BYTES))
 }
 
 /// Pure policy: how many decode workers may run concurrently.
@@ -244,11 +260,24 @@ mod tests {
     }
 
     #[test]
-    fn cache_capacity_is_twice_the_budget_capped_by_available_memory() {
-        assert_eq!(cache_capacity_for(Some(memory(64, 36))), 4 * GIB);
-        assert_eq!(cache_capacity_for(Some(memory(16, 8))), 4 * GIB);
-        assert_eq!(cache_capacity_for(Some(memory(16, 4))), 2 * GIB);
-        assert_eq!(cache_capacity_for(Some(memory(8, 6))), 2 * GIB);
+    fn cache_capacity_is_twice_the_budget_capped_by_available_memory_and_1_5_gib() {
+        // Big machines hit the 1.5 GiB cap (previously 4 GiB).
+        assert_eq!(
+            cache_capacity_for(Some(memory(64, 36))),
+            MAX_CACHE_CAPACITY_BYTES
+        );
+        assert_eq!(
+            cache_capacity_for(Some(memory(16, 8))),
+            MAX_CACHE_CAPACITY_BYTES
+        );
+        assert_eq!(
+            cache_capacity_for(Some(memory(16, 4))),
+            MAX_CACHE_CAPACITY_BYTES
+        );
+        assert_eq!(
+            cache_capacity_for(Some(memory(8, 6))),
+            MAX_CACHE_CAPACITY_BYTES
+        );
         // 4 GiB with 3 GiB free: 2 * 512 MiB = 1 GiB <= 1.5 GiB.
         assert_eq!(cache_capacity_for(Some(memory(4, 3))), GIB);
         // Available memory smaller than the doubled budget caps the cache,
@@ -269,7 +298,17 @@ mod tests {
         ] {
             let budget = decode_budget_for(snapshot);
             let cache = cache_capacity_for(snapshot);
-            assert!(cache >= budget, "cache {cache} must hold a {budget} image");
+            // The cache holds the largest image whenever the budget fits the
+            // cap; on 2 GiB-budget machines it holds the cap instead.
+            assert!(
+                cache >= budget.min(MAX_CACHE_CAPACITY_BYTES),
+                "cache {cache} must hold a {budget} image up to the cap"
+            );
+            assert!(
+                cache <= MAX_CACHE_CAPACITY_BYTES,
+                "cache {cache} exceeds the 1.5 GiB cap"
+            );
+            assert!(cache >= MIN_DECODE_BUDGET_BYTES);
         }
     }
 
@@ -297,8 +336,8 @@ mod tests {
         let budget = decode_alloc_budget();
         let cache = cache_capacity_bytes();
         assert!((MIN_DECODE_BUDGET_BYTES..=MAX_DECODE_BUDGET_BYTES).contains(&budget));
-        assert!(cache >= budget);
-        assert!(cache <= MAX_DECODE_BUDGET_BYTES * 2);
+        assert!(cache >= budget.min(MAX_CACHE_CAPACITY_BYTES));
+        assert!(cache <= MAX_CACHE_CAPACITY_BYTES);
         // Calling again returns the cached values.
         assert_eq!(decode_alloc_budget(), budget);
         assert_eq!(cache_capacity_bytes(), cache);

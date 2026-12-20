@@ -67,7 +67,7 @@ flowchart LR
     
     Main -->|"当前索引 N 变更"| CacheMgr
     CacheMgr -->|"取消过期任务 / 派发 N-2..N+2"| Pool["Rayon 多核解码池"]
-    Pool -->|"写入内存 LRU"| MemCache["解码后图像内存池 (按物理内存 1–4 GiB 动态预算)"]
+    Pool -->|"写入内存 LRU"| MemCache["解码后图像内存池 (按物理内存动态预算、封顶 1.5 GiB；不透明图 RGB8 存储)"]
     MemCache -->|"异步上传"| GpuCache["wgpu 纹理缓存 (当前图 + 邻近图)"]
     GpuCache --> Main
     
