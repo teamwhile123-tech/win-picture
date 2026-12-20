@@ -1,38 +1,31 @@
-//! Floating, auto-hiding HUD drawn over the image canvas.
+//! Floating, hover-revealed HUD drawn over the image canvas.
 //!
-//! Two capsules are anchored to the top and bottom edges of the window:
+//! Two independent capsules are anchored to the top and bottom edges of the
+//! window:
 //!
 //! * the **top bar** shows the file name, image resolution, zoom percentage,
 //!   position in the folder (`i/n`), the animation frame indicator and the
 //!   active view transform;
-//! * the **bottom bar** holds the navigation / view / playback / fullscreen
-//!   buttons.
+//! * the **bottom bar** holds the 7 localized view / rotation / playback /
+//!   fullscreen / filmstrip buttons.
 //!
-//! The HUD is pure state plus a small painter: it only uses egui primitives
-//! (`Area`, `Frame`, `Painter`) and never touches the GPU pipeline. It fades in
-//! on pointer activity or hover and fades out 1.5 s after the last activity;
-//! once fully hidden the caller can park the event loop in a pure `Wait`.
+//! Both capsules follow the same hover-zone model as the side edge-navigation
+//! chevron pills: they are hidden during normal viewing (center cursor), and
+//! each appears independently only while the pointer is inside its own edge
+//! reveal zone (or over the already-drawn capsule). When the pointer leaves
+//! the zone or the window, the capsule hides immediately with zero timers and
+//! zero idle CPU wake-ups in `ControlFlow::Wait`.
 //!
 //! Buttons are self-drawn `Sense::CLICK` widgets (never `FOCUSABLE`), so a HUD
 //! click never steals keyboard focus and global shortcuts keep working.
 
-use std::time::{Duration, Instant};
-
 use egui::{
-    Align2, Area, Color32, Context, CornerRadius, FontId, Frame, Id, Label, Margin, Order, Rect,
-    RichText, Sense, Stroke, StrokeKind, Ui, vec2,
+    Align2, Area, Color32, Context, CornerRadius, FontId, Frame, Id, Label, Margin, Order, Pos2,
+    Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 
 use crate::i18n::Strings;
 
-/// Time without pointer activity before the HUD starts fading out.
-pub const IDLE_TIMEOUT: Duration = Duration::from_millis(1500);
-/// Duration of one full fade (0 -> 1 or 1 -> 0).
-pub const FADE_DURATION: Duration = Duration::from_millis(220);
-/// Repaint cadence while a fade is in progress.
-const FADE_FRAME: Duration = Duration::from_millis(16);
-/// Upper bound for one fade step, so a long stall cannot jump the alpha.
-const MAX_FADE_STEP: Duration = Duration::from_millis(250);
 /// Maximum capsule width (logical points); narrower windows shrink it.
 const MAX_CAPSULE_WIDTH: f32 = 620.0;
 /// Horizontal margin from the window edge.
@@ -42,21 +35,22 @@ const TOP_OFFSET: f32 = 10.0;
 const BOTTOM_OFFSET: f32 = 12.0;
 /// Inner horizontal margin of both capsules.
 const CAPSULE_PADDING_X: f32 = 12.0;
+/// Height of the top reveal band (logical points). The top capsule occupies
+/// `10..44 pt`, leaving a 16 pt buffer below it (matching edge-nav hover).
+const TOP_REVEAL_HEIGHT: f32 = 60.0;
+/// Height of the bottom reveal band (logical points). The bottom capsule
+/// occupies `H-52..H-12 pt`; matching `filmstrip::BOTTOM_OFFSET` (64 pt) leaves
+/// a 12 pt buffer above the capsule without overlapping the filmstrip card.
+const BOTTOM_REVEAL_HEIGHT: f32 = 64.0;
 
 /// A button action requested by the HUD. The app applies it after the egui
 /// pass has finished (the HUD itself never mutates application state).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HudAction {
-    Previous,
-    Next,
     Fit,
     ActualSize,
-    ZoomIn,
-    ZoomOut,
     RotateClockwise,
     RotateCounterClockwise,
-    FlipHorizontal,
-    FlipVertical,
     TogglePlayback,
     ToggleFullscreen,
     ToggleFilmstrip,
@@ -83,11 +77,16 @@ pub struct HudInfo<'a> {
     /// Clockwise quarter turns (0..3).
     pub rotation: u8,
     pub flipped: bool,
-    pub can_previous: bool,
-    pub can_next: bool,
     pub fullscreen: bool,
-    /// True while the thumbnail filmstrip is toggled on (highlights the T button).
+    /// True while the thumbnail filmstrip is toggled on (highlights the button).
     pub filmstrip: bool,
+}
+
+/// Which HUD capsules should be visible for the current pointer position.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HudHover {
+    pub top: bool,
+    pub bottom: bool,
 }
 
 /// Result of drawing the HUD for one frame.
@@ -95,149 +94,61 @@ pub struct HudInfo<'a> {
 pub struct HudOutput {
     /// A button was clicked (at most one action per frame).
     pub action: Option<HudAction>,
-    /// The pointer is over the HUD (keeps it awake).
-    pub pointer_over: bool,
     /// Logical rectangles of the top and bottom capsules drawn this frame.
-    /// `None` when the HUD is hidden or a capsule was not drawn. Used by the
-    /// app to stop wheel / click input from falling through to the canvas.
+    /// `None` when a capsule was not drawn. Used by the app to stop wheel /
+    /// click input from falling through to the canvas.
     pub rects: [Option<Rect>; 2],
 }
 
-/// HUD fade state machine.
-#[derive(Debug, Clone, Copy)]
-pub struct Hud {
-    alpha: f32,
-    /// Last time the pointer moved / hovered or a shortcut fired.
-    last_activity: Instant,
-    /// Last tick time used for delta-time integration.
-    last_tick: Instant,
-    /// True while a fade animation is running.
-    animating: bool,
-    /// True when the pointer was over a capsule on the last drawn frame.
-    /// Hovering keeps the HUD visible without needing pointer motion.
-    pointer_over: bool,
+/// Top edge reveal zone in logical points.
+pub fn top_reveal_zone(screen: Rect) -> Rect {
+    let height = TOP_REVEAL_HEIGHT.min(screen.height());
+    Rect::from_min_size(screen.min, vec2(screen.width(), height))
 }
 
-impl Default for Hud {
-    fn default() -> Self {
-        Self::new()
-    }
+/// Bottom edge reveal zone in logical points.
+pub fn bottom_reveal_zone(screen: Rect) -> Rect {
+    let height = BOTTOM_REVEAL_HEIGHT.min(screen.height());
+    Rect::from_min_size(
+        pos2(screen.min.x, screen.max.y - height),
+        vec2(screen.width(), height),
+    )
 }
 
-impl Hud {
-    /// Starts fully hidden, with the idle clock already expired.
-    pub fn new() -> Self {
-        let now = Instant::now();
-        Self {
-            alpha: 0.0,
-            last_activity: now - IDLE_TIMEOUT - FADE_DURATION,
-            last_tick: now,
-            animating: false,
-            pointer_over: false,
-        }
+/// Computes independent top/bottom capsule visibility for logical pointer
+/// position `pos`. Including the rectangles drawn on the previous frame keeps
+/// a visible capsule open even if its painted height slightly exceeds the
+/// nominal reveal band.
+pub fn hover_state(screen: Rect, pos: Option<Pos2>, rects: [Option<Rect>; 2]) -> HudHover {
+    let Some(pos) = pos else {
+        return HudHover::default();
+    };
+    let top = top_reveal_zone(screen).contains(pos) || rects[0].is_some_and(|r| r.contains(pos));
+    let bottom =
+        bottom_reveal_zone(screen).contains(pos) || rects[1].is_some_and(|r| r.contains(pos));
+    HudHover { top, bottom }
+}
+
+/// Draws whichever HUD capsules are currently hovered and returns the
+/// requested action plus the rectangles of the capsules actually painted.
+pub fn show(
+    ctx: &Context,
+    info: &HudInfo<'_>,
+    strings: &Strings,
+    dark_mode: bool,
+    hover: HudHover,
+) -> HudOutput {
+    let mut output = HudOutput::default();
+    if !hover.top && !hover.bottom {
+        return output;
     }
+    let palette = Palette::for_mode(dark_mode);
+    let screen = ctx.content_rect();
+    let available = screen.width();
+    let capsule_width = (available - 2.0 * EDGE_MARGIN).clamp(0.0, MAX_CAPSULE_WIDTH);
+    let max_inner_width = (capsule_width - 2.0 * CAPSULE_PADDING_X).max(0.0);
 
-    /// Current opacity in `[0, 1]`.
-    #[allow(dead_code)] // Public state-machine surface; used by tests.
-    pub fn alpha(&self) -> f32 {
-        self.alpha
-    }
-
-    /// Registers pointer motion, a hover over the HUD or a shortcut: the HUD
-    /// becomes (or stays) fully visible and its idle timer restarts.
-    pub fn notify_activity(&mut self, now: Instant) {
-        self.last_activity = now;
-        if self.alpha <= 0.0 {
-            // Start the fade-in clock now: the previous tick may be long ago
-            // because a parked HUD renders no frames.
-            self.last_tick = now;
-        }
-        if self.alpha < 1.0 {
-            self.animating = true;
-        }
-    }
-
-    /// Advances the fade by the elapsed time. Returns true while the fade is
-    /// still running. `hidden` snaps the HUD to invisible (window minimized,
-    /// occluded, or no image on screen).
-    pub fn tick(&mut self, now: Instant, hidden: bool) -> bool {
-        if hidden {
-            self.alpha = 0.0;
-            self.animating = false;
-            self.pointer_over = false;
-            self.last_tick = now;
-            self.last_activity = now - IDLE_TIMEOUT - FADE_DURATION;
-            return false;
-        }
-        let elapsed = now.saturating_duration_since(self.last_tick);
-        // Hovering a capsule counts as activity: refresh the idle clock so the
-        // HUD does not flicker out while the pointer rests on a button.
-        if self.pointer_over {
-            self.last_activity = now;
-        }
-        // While fading, clamp the step so a suspended process resumes smoothly;
-        // while fully visible only the idle timer matters.
-        let dt = if self.animating {
-            elapsed.min(MAX_FADE_STEP)
-        } else {
-            elapsed.min(Duration::from_millis(16))
-        };
-        self.last_tick = now;
-        let idle = now.saturating_duration_since(self.last_activity) >= IDLE_TIMEOUT;
-        let target = if idle { 0.0 } else { 1.0 };
-        let step = dt.as_secs_f32() / FADE_DURATION.as_secs_f32();
-        if self.alpha < target {
-            self.alpha = (self.alpha + step).min(target);
-        } else if self.alpha > target {
-            self.alpha = (self.alpha - step).max(target);
-        }
-        let still = self.alpha != target;
-        self.animating = still;
-        still
-    }
-
-    /// Earliest instant at which `tick`/`show` must run again, or `None` when
-    /// the HUD is fully hidden and parked.
-    pub fn next_deadline(&self, now: Instant, hidden: bool) -> Option<Instant> {
-        if hidden {
-            return None;
-        }
-        if self.animating {
-            return Some(self.last_tick + FADE_FRAME);
-        }
-        if self.alpha > 0.0 {
-            let idle_at = self.last_activity + IDLE_TIMEOUT;
-            if now < idle_at {
-                return Some(idle_at);
-            }
-            // Idle timeout elapsed but the fade-out has not started yet.
-            return Some(now);
-        }
-        None
-    }
-
-    /// Draws the HUD and returns the requested action, hover state and the
-    /// rectangles of the capsules that were actually painted.
-    pub fn show(
-        &mut self,
-        ctx: &Context,
-        info: &HudInfo<'_>,
-        strings: &Strings,
-        dark_mode: bool,
-        now: Instant,
-    ) -> HudOutput {
-        let mut output = HudOutput::default();
-        if self.alpha <= 0.0 {
-            self.pointer_over = false;
-            return output;
-        }
-        let palette = Palette::for_mode(dark_mode);
-        let screen = ctx.content_rect();
-        let available = screen.width();
-        let capsule_width = (available - 2.0 * EDGE_MARGIN).clamp(0.0, MAX_CAPSULE_WIDTH);
-        let mut pointer_over = false;
-
-        // --- Top bar ---------------------------------------------------
+    if hover.top {
         let top = Area::new(Id::unique("winpic_hud_top"))
             .order(Order::Foreground)
             .anchor(Align2::CENTER_TOP, vec2(0.0, TOP_OFFSET))
@@ -247,7 +158,6 @@ impl Hud {
             .interactable(true)
             .sense(Sense::CLICK)
             .show(ctx, |ui| {
-                ui.multiply_opacity(self.alpha);
                 ui.set_width(capsule_width);
                 Frame::NONE
                     .fill(palette.bg)
@@ -256,17 +166,15 @@ impl Hud {
                     .inner_margin(Margin::symmetric(CAPSULE_PADDING_X as i8, 7))
                     .shadow(palette.shadow)
                     .show(ui, |ui| {
-                        ui.set_width((capsule_width - 2.0 * CAPSULE_PADDING_X).max(0.0));
+                        ui.set_width(max_inner_width);
                         ui.set_height(20.0);
                         paint_top_bar(ui, info, strings, &palette);
                     });
             });
-        if top.response.container_contains_pointer() {
-            pointer_over = true;
-        }
         output.rects[0] = Some(top.response.rect);
+    }
 
-        // --- Bottom bar ------------------------------------------------
+    if hover.bottom {
         let mut action = None;
         let bottom = Area::new(Id::unique("winpic_hud_bottom"))
             .order(Order::Foreground)
@@ -277,8 +185,6 @@ impl Hud {
             .interactable(true)
             .sense(Sense::CLICK)
             .show(ctx, |ui| {
-                ui.multiply_opacity(self.alpha);
-                ui.set_width(capsule_width);
                 Frame::NONE
                     .fill(palette.bg)
                     .stroke(Stroke::new(1.0, palette.stroke))
@@ -286,23 +192,16 @@ impl Hud {
                     .inner_margin(Margin::symmetric(CAPSULE_PADDING_X as i8, 7))
                     .shadow(palette.shadow)
                     .show(ui, |ui| {
-                        ui.set_width((capsule_width - 2.0 * CAPSULE_PADDING_X).max(0.0));
+                        ui.set_max_width(max_inner_width);
                         ui.set_height(26.0);
-                        action = paint_bottom_bar(ui, info, strings, &palette);
+                        action = paint_bottom_bar(ui, info, strings, &palette, max_inner_width);
                     });
             });
-        if bottom.response.container_contains_pointer() {
-            pointer_over = true;
-        }
         output.rects[1] = Some(bottom.response.rect);
         output.action = action;
-        output.pointer_over = pointer_over;
-        self.pointer_over = pointer_over;
-        if pointer_over {
-            self.notify_activity(now);
-        }
-        output
     }
+
+    output
 }
 
 /// Picks the metadata detail level and file-name width that fits `content_width`.
@@ -364,7 +263,7 @@ fn paint_top_bar(ui: &mut Ui, info: &HudInfo<'_>, strings: &Strings, palette: &P
         ui.spacing_mut().item_spacing.x = spacing;
         if name_width >= 8.0 {
             ui.allocate_ui_with_layout(
-                egui::vec2(name_width, 18.0),
+                vec2(name_width, 18.0),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.add(
@@ -436,14 +335,11 @@ fn top_bar_items(
     meta
 }
 
-/// Paints the bottom bar buttons into `ui` and returns the clicked action.
-fn paint_bottom_bar(
-    ui: &mut Ui,
+/// Builds the 7 localized bottom-bar buttons: `(label, action, enabled, tooltip)`.
+fn bottom_buttons<'a>(
     info: &HudInfo<'_>,
-    strings: &Strings,
-    palette: &Palette,
-) -> Option<HudAction> {
-    let mut clicked = None;
+    strings: &'a Strings,
+) -> [(&'a str, HudAction, bool, &'a str); 7] {
     let play_label = if info.playing && info.animated {
         strings.hud_label_pause
     } else {
@@ -458,27 +354,34 @@ fn paint_bottom_bar(
     } else {
         strings.hud_static
     };
-    let buttons: [(&str, HudAction, bool, &str); 13] = [
+    let (fullscreen_label, fullscreen_tip) = if info.fullscreen {
         (
-            "‹",
-            HudAction::Previous,
-            info.can_previous,
-            strings.hud_previous,
+            strings.hud_label_exit_fullscreen,
+            strings.hud_exit_fullscreen,
+        )
+    } else {
+        (strings.hud_label_fullscreen, strings.hud_fullscreen)
+    };
+    [
+        (strings.hud_label_fit, HudAction::Fit, true, strings.hud_fit),
+        (
+            strings.hud_label_actual,
+            HudAction::ActualSize,
+            true,
+            strings.hud_actual,
         ),
-        ("›", HudAction::Next, info.can_next, strings.hud_next),
-        ("Fit", HudAction::Fit, true, strings.hud_fit),
-        ("1:1", HudAction::ActualSize, true, strings.hud_actual),
-        ("-", HudAction::ZoomOut, true, strings.hud_zoom_out),
-        ("+", HudAction::ZoomIn, true, strings.hud_zoom_in),
-        ("R", HudAction::RotateClockwise, true, strings.hud_rotate_cw),
         (
-            "L",
+            strings.hud_label_rotate_cw,
+            HudAction::RotateClockwise,
+            true,
+            strings.hud_rotate_cw,
+        ),
+        (
+            strings.hud_label_rotate_ccw,
             HudAction::RotateCounterClockwise,
             true,
             strings.hud_rotate_ccw,
         ),
-        ("H", HudAction::FlipHorizontal, true, strings.hud_flip_h),
-        ("V", HudAction::FlipVertical, true, strings.hud_flip_v),
         (
             play_label,
             HudAction::TogglePlayback,
@@ -486,21 +389,51 @@ fn paint_bottom_bar(
             play_tip,
         ),
         (
-            if info.fullscreen {
-                strings.hud_label_exit_fullscreen
-            } else {
-                strings.hud_label_fullscreen
-            },
+            fullscreen_label,
             HudAction::ToggleFullscreen,
             true,
-            if info.fullscreen {
-                strings.hud_exit_fullscreen
-            } else {
-                strings.hud_fullscreen
-            },
+            fullscreen_tip,
         ),
-        ("T", HudAction::ToggleFilmstrip, true, strings.hud_filmstrip),
-    ];
+        (
+            strings.hud_label_filmstrip,
+            HudAction::ToggleFilmstrip,
+            true,
+            strings.hud_filmstrip,
+        ),
+    ]
+}
+
+/// Picks the largest `(padding, spacing)` that lets a row of buttons with
+/// `text_widths` fit inside `available`, returning `(padding, spacing, total_width)`.
+fn fit_bottom_bar(text_widths: &[f32], available: f32) -> (f32, f32, f32) {
+    let row_width = |padding: f32, spacing: f32| {
+        text_widths
+            .iter()
+            .map(|width| width.max(18.0) + padding)
+            .sum::<f32>()
+            + spacing * text_widths.len().saturating_sub(1) as f32
+    };
+    for (padding, spacing) in [(16.0, 4.0), (12.0, 3.0), (8.0, 2.0), (4.0, 1.0)] {
+        let total = row_width(padding, spacing);
+        if total <= available {
+            return (padding, spacing, total);
+        }
+    }
+    let (padding, spacing) = (4.0, 1.0);
+    (padding, spacing, row_width(padding, spacing).min(available))
+}
+
+/// Paints the 7 localized bottom bar buttons into `ui` and returns the clicked
+/// action.
+fn paint_bottom_bar(
+    ui: &mut Ui,
+    info: &HudInfo<'_>,
+    strings: &Strings,
+    palette: &Palette,
+    max_width: f32,
+) -> Option<HudAction> {
+    let mut clicked = None;
+    let buttons = bottom_buttons(info, strings);
     // Choose padding and spacing so the row fits the narrowest supported
     // window (420 pt) without spilling out of the capsule.
     let font = FontId::proportional(13.0);
@@ -513,18 +446,14 @@ fn paint_bottom_bar(
                 .x
         })
         .collect();
-    let available = ui.available_width();
-    let (padding, spacing) = [(16.0, 4.0), (10.0, 3.0), (6.0, 2.0), (4.0, 1.0)]
-        .into_iter()
-        .find(|(padding, spacing)| {
-            let total: f32 = text_widths
-                .iter()
-                .map(|width| width.max(18.0) + padding)
-                .sum::<f32>()
-                + spacing * (buttons.len() - 1) as f32;
-            total <= available
-        })
-        .unwrap_or((4.0, 1.0));
+    let (padding, spacing, total_width) = fit_bottom_bar(&text_widths, max_width);
+    ui.set_width(total_width);
+    // Never paint horizontally outside the capsule even in the extreme fallback.
+    let row_min_x = ui.cursor().min.x;
+    let mut clip = ui.clip_rect();
+    clip.min.x = clip.min.x.max(row_min_x);
+    clip.max.x = clip.max.x.min(row_min_x + total_width);
+    ui.set_clip_rect(clip);
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = spacing;
         for ((label, action, enabled, tooltip), text_width) in
@@ -558,7 +487,7 @@ struct ButtonSpec {
     action: HudAction,
     enabled: bool,
     padding: f32,
-    /// Toggled-on state (highlighted background), used by the T button.
+    /// Toggled-on state (highlighted background), used by the filmstrip button.
     active: bool,
 }
 
@@ -670,139 +599,136 @@ impl Palette {
 mod tests {
     use super::*;
 
-    fn t0() -> Instant {
-        Instant::now()
-    }
-
-    #[test]
-    fn starts_hidden_and_parked() {
-        let hud = Hud::new();
-        assert_eq!(hud.alpha(), 0.0);
-        assert_eq!(hud.next_deadline(Instant::now(), false), None);
-    }
-
     #[test]
     fn default_output_has_no_action_or_rects() {
         let output = HudOutput::default();
         assert!(output.action.is_none());
-        assert!(!output.pointer_over);
         assert_eq!(output.rects, [None, None]);
     }
 
     #[test]
-    fn activity_fades_in_and_stays_visible_until_idle() {
-        let mut hud = Hud::new();
-        let start = t0();
-        hud.notify_activity(start);
-        assert!(hud.tick(start, false));
-        assert_eq!(hud.alpha(), 0.0);
-        // 110 ms later: halfway through the 220 ms fade.
-        let mid = start + Duration::from_millis(110);
-        assert!(hud.tick(mid, false));
-        assert!((hud.alpha() - 0.5).abs() < 0.01);
-        let done = start + Duration::from_millis(230);
-        assert!(!hud.tick(done, false));
-        assert_eq!(hud.alpha(), 1.0);
-        // Fully visible: the next deadline is the idle timeout.
-        assert_eq!(hud.next_deadline(done, false), Some(start + IDLE_TIMEOUT));
+    fn reveal_zones_are_independent_edge_bands() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1120.0, 720.0));
+        let top = top_reveal_zone(screen);
+        let bottom = bottom_reveal_zone(screen);
+        assert_eq!(top.min, pos2(0.0, 0.0));
+        assert_eq!(top.max, pos2(1120.0, TOP_REVEAL_HEIGHT));
+        assert_eq!(bottom.min, pos2(0.0, 720.0 - BOTTOM_REVEAL_HEIGHT));
+        assert_eq!(bottom.max, pos2(1120.0, 720.0));
+        assert!(!top.intersects(bottom));
+
+        // Tiny heights clamp instead of overflowing.
+        let tiny = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 40.0));
+        assert_eq!(top_reveal_zone(tiny).height(), 40.0);
+        assert_eq!(bottom_reveal_zone(tiny).height(), 40.0);
     }
 
     #[test]
-    fn idle_timeout_fades_out_then_parks() {
-        let mut hud = Hud::new();
-        let start = t0();
-        hud.notify_activity(start);
-        let visible = start + Duration::from_millis(300);
-        hud.tick(visible, false);
-        assert_eq!(hud.alpha(), 1.0);
-        // No activity: at the idle deadline the fade-out starts.
-        let idle = start + IDLE_TIMEOUT;
-        assert_eq!(hud.next_deadline(idle, false), Some(idle));
-        hud.tick(idle, false);
-        assert!(hud.alpha() < 1.0);
-        assert!(hud.next_deadline(idle, false).is_some());
-        // After a full fade the HUD is parked (no deadline).
-        let later = idle + FADE_DURATION + Duration::from_millis(50);
-        assert!(!hud.tick(later, false));
-        assert_eq!(hud.alpha(), 0.0);
-        assert_eq!(hud.next_deadline(later, false), None);
-    }
-
-    #[test]
-    fn hover_activity_keeps_the_hud_awake() {
-        let mut hud = Hud::new();
-        let start = t0();
-        hud.notify_activity(start);
-        hud.tick(start + Duration::from_millis(300), false);
-        // Pointer moves at 1400 ms: the idle deadline is pushed out.
-        let move_at = start + Duration::from_millis(1400);
-        hud.notify_activity(move_at);
-        hud.tick(move_at, false);
-        assert_eq!(hud.alpha(), 1.0);
+    fn hover_state_reveals_each_capsule_independently() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1120.0, 720.0));
+        // No cursor (e.g. CursorLeft / initial launch): both hidden.
         assert_eq!(
-            hud.next_deadline(move_at, false),
-            Some(move_at + IDLE_TIMEOUT)
+            hover_state(screen, None, [None, None]),
+            HudHover {
+                top: false,
+                bottom: false,
+            }
+        );
+        // Center of the image: both hidden.
+        assert_eq!(
+            hover_state(screen, Some(pos2(560.0, 360.0)), [None, None]),
+            HudHover {
+                top: false,
+                bottom: false,
+            }
+        );
+        // Top edge: only top capsule.
+        assert_eq!(
+            hover_state(screen, Some(pos2(560.0, 12.0)), [None, None]),
+            HudHover {
+                top: true,
+                bottom: false,
+            }
+        );
+        // Bottom edge: only bottom capsule.
+        assert_eq!(
+            hover_state(screen, Some(pos2(560.0, 700.0)), [None, None]),
+            HudHover {
+                top: false,
+                bottom: true,
+            }
+        );
+        // Filmstrip band (just above bottom reveal zone) does not trigger bottom HUD.
+        assert_eq!(
+            hover_state(screen, Some(pos2(560.0, 640.0)), [None, None]),
+            HudHover {
+                top: false,
+                bottom: false,
+            }
+        );
+        // Already-drawn capsule rect keeps the capsule open even slightly past the band.
+        let top_rect = Rect::from_min_size(pos2(300.0, 10.0), vec2(520.0, 60.0));
+        assert_eq!(
+            hover_state(screen, Some(pos2(560.0, 65.0)), [Some(top_rect), None]),
+            HudHover {
+                top: true,
+                bottom: false,
+            }
+        );
+        // Outside both the band and the drawn rect: hides cleanly.
+        assert_eq!(
+            hover_state(screen, Some(pos2(560.0, 120.0)), [Some(top_rect), None]),
+            HudHover {
+                top: false,
+                bottom: false,
+            }
         );
     }
 
     #[test]
-    fn hidden_snaps_invisible_and_parks() {
-        let mut hud = Hud::new();
-        let start = t0();
-        hud.notify_activity(start);
-        hud.tick(start + Duration::from_millis(300), false);
-        assert_eq!(hud.alpha(), 1.0);
-        assert!(!hud.tick(start + Duration::from_millis(400), true));
-        assert_eq!(hud.alpha(), 0.0);
+    fn bottom_buttons_are_the_seven_localized_actions() {
+        let info = narrow_info();
+        let zh = Strings::for_lang(crate::i18n::Lang::ZhCn);
+        let zh_buttons = bottom_buttons(&info, &zh);
+        assert_eq!(zh_buttons.len(), 7);
+        let zh_labels: Vec<&str> = zh_buttons.iter().map(|(label, _, _, _)| *label).collect();
         assert_eq!(
-            hud.next_deadline(start + Duration::from_millis(400), true),
-            None
+            zh_labels,
+            vec!["适应", "1:1", "顺时针", "逆时针", "暂停", "退出", "缩略图"]
         );
-        // Not hidden anymore, but no activity: it stays hidden.
+
+        let en = Strings::for_lang(crate::i18n::Lang::EnUs);
+        let mut static_info = narrow_info();
+        static_info.animated = false;
+        static_info.playing = false;
+        static_info.fullscreen = false;
+        let en_buttons = bottom_buttons(&static_info, &en);
+        assert_eq!(en_buttons.len(), 7);
+        let en_labels: Vec<&str> = en_buttons.iter().map(|(label, _, _, _)| *label).collect();
         assert_eq!(
-            hud.next_deadline(start + Duration::from_millis(500), false),
-            None
+            en_labels,
+            vec!["Fit", "1:1", "CW", "CCW", "Play", "Fullscreen", "Strip"]
         );
+        // Play button stays disabled on static images.
+        assert!(!en_buttons[4].2);
+        // Tooltips preserve keyboard shortcut hints.
+        assert!(zh_buttons[2].3.contains("(R)"));
+        assert!(en_buttons[2].3.contains("(R)"));
     }
 
     #[test]
-    fn hovering_keeps_the_hud_awake() {
-        let mut hud = Hud::new();
-        let start = t0();
-        hud.notify_activity(start);
-        hud.tick(start + Duration::from_millis(300), false);
-        assert_eq!(hud.alpha(), 1.0);
-        // Simulate `show` having seen the pointer over a capsule.
-        hud.pointer_over = true;
-        // Well past the idle timeout, still hovering: the idle clock is
-        // refreshed on every tick, so the HUD stays fully visible.
-        let hover_at = start + Duration::from_secs(5);
-        assert!(!hud.tick(hover_at, false));
-        assert_eq!(hud.alpha(), 1.0);
-        assert_eq!(
-            hud.next_deadline(hover_at, false),
-            Some(hover_at + IDLE_TIMEOUT)
-        );
-        // Leaving the capsule lets it fade out again.
-        hud.pointer_over = false;
-        let leave_at = hover_at + Duration::from_millis(16);
-        hud.tick(leave_at, false);
-        let idle_at = hover_at + IDLE_TIMEOUT;
-        assert_eq!(hud.next_deadline(idle_at, false), Some(idle_at));
-        hud.tick(idle_at, false);
-        assert!(hud.alpha() < 1.0);
-    }
+    fn fit_bottom_bar_adapts_padding_for_narrow_windows() {
+        // Approximate widths for the 7 Chinese buttons at 13 pt.
+        let zh_widths = [26.0, 18.0, 39.0, 39.0, 26.0, 26.0, 39.0];
+        let (padding, spacing, total) = fit_bottom_bar(&zh_widths, 372.0);
+        assert_eq!((padding, spacing), (16.0, 4.0));
+        assert!(total <= 372.0, "total={total}");
 
-    #[test]
-    fn long_stall_does_not_jump_alpha() {
-        let mut hud = Hud::new();
-        let start = t0();
-        hud.notify_activity(start);
-        hud.tick(start, false);
-        // Simulate a 5 s stall in the middle of the fade-in.
-        let resumed = start + Duration::from_secs(5);
-        hud.tick(resumed, false);
-        assert!(hud.alpha() <= 0.26, "alpha jumped to {}", hud.alpha());
+        // Tighter available width drops padding/spacing so nothing overflows.
+        let (padding, spacing, total) = fit_bottom_bar(&zh_widths, 280.0);
+        assert!(padding < 16.0);
+        assert!(spacing < 4.0);
+        assert!(total <= 280.0, "total={total}");
     }
 
     fn narrow_info() -> HudInfo<'static> {
@@ -818,8 +744,6 @@ mod tests {
             animated: true,
             rotation: 3,
             flipped: true,
-            can_previous: true,
-            can_next: true,
             fullscreen: true,
             filmstrip: true,
         }
@@ -900,16 +824,5 @@ mod tests {
         let items = top_bar_items(&info, &strings, &palette, true, true);
         assert!(items.iter().any(|(text, _)| text == "4000×3000"));
         assert!(!items.iter().any(|(text, _)| text.contains('→')));
-    }
-
-    #[test]
-    fn fade_in_after_parked_starts_from_zero() {
-        let mut hud = Hud::new();
-        let start = t0();
-        hud.notify_activity(start);
-        hud.tick(start, false);
-        assert_eq!(hud.alpha(), 0.0);
-        hud.tick(start + Duration::from_millis(55), false);
-        assert!((hud.alpha() - 0.25).abs() < 0.02);
     }
 }

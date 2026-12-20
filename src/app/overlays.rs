@@ -593,16 +593,51 @@ impl WinPicApp {
             .any(|rect| rect.contains(pos))
     }
 
-    /// Records real pointer motion for the HUD activity clock. Repeated events
-    /// at the same position (for example synthesised moves) do not wake it.
-    pub(super) fn note_pointer_activity(&mut self, position: PhysicalPosition<f64>) {
+    /// Computes independent top/bottom HUD hover visibility for a logical
+    /// cursor position (returning both false when no image is on screen).
+    pub(super) fn hud_hover_at(&self, pos: Option<egui::Pos2>) -> HudHover {
+        if self.camera.is_none() {
+            return HudHover::default();
+        }
+        let Some(screen) = self.edge_nav_screen() else {
+            return HudHover::default();
+        };
+        crate::ui::hud::hover_state(screen, pos, self.hud_rects)
+    }
+
+    /// Hover visibility for the latest tracked cursor position.
+    pub(super) fn current_hud_hover(&self) -> HudHover {
+        let pos = self.hud_cursor.and_then(|(x, y)| {
+            let scale = self.window.as_ref()?.scale_factor();
+            (scale > 0.0).then(|| egui::pos2((x / scale) as f32, (y / scale) as f32))
+        });
+        self.hud_hover_at(pos)
+    }
+
+    /// Updates the tracked pointer position and requests a redraw only when
+    /// the pointer crosses a top/bottom HUD or side edge-nav hover boundary.
+    /// Runs even when egui consumed the event so moving off a visible capsule
+    /// always hides it cleanly.
+    pub(super) fn update_hover_state(&mut self, position: PhysicalPosition<f64>) {
         let current = (position.x, position.y);
         if self.hud_cursor == Some(current) {
             return;
         }
+        let scale = self
+            .window
+            .as_ref()
+            .map_or(1.0, |window| window.scale_factor());
+        let to_logical = |(x, y): (f64, f64)| egui::pos2((x / scale) as f32, (y / scale) as f32);
+        let old_pos = self.hud_cursor.map(to_logical);
+        let new_pos = to_logical(current);
+        let was_hud = self.hud_hover_at(old_pos);
+        let was_edge = old_pos.is_some_and(|pos| self.edge_nav_hovered_at(pos));
         self.hud_cursor = Some(current);
-        let now = Instant::now();
-        self.hud.notify_activity(now);
+        let now_hud = self.hud_hover_at(Some(new_pos));
+        let now_edge = self.edge_nav_hovered_at(new_pos);
+        if was_hud != now_hud || was_edge != now_edge {
+            self.request_redraw();
+        }
     }
 
     /// Builds the HUD snapshot for the image currently on the canvas. `None`
@@ -645,8 +680,6 @@ impl WinPicApp {
             animated,
             rotation: camera.transform().rotation(),
             flipped: camera.transform().flipped(),
-            can_previous: count > 0 && index > 0,
-            can_next: count > 0 && index + 1 < count,
             fullscreen: self.fullscreen,
             filmstrip: self.filmstrip.is_visible(),
         })
@@ -655,8 +688,6 @@ impl WinPicApp {
     /// Runs a HUD button action on the UI thread.
     pub(super) fn apply_hud_action(&mut self, action: HudAction) {
         match action {
-            HudAction::Previous => self.navigate_relative(-1),
-            HudAction::Next => self.navigate_relative(1),
             HudAction::Fit => {
                 if let Some(camera) = self.camera.as_mut() {
                     camera.animate_to_fit();
@@ -674,25 +705,10 @@ impl WinPicApp {
                 self.last_frame_time = Instant::now();
                 self.request_redraw();
             }
-            HudAction::ZoomIn | HudAction::ZoomOut => {
-                let anchor = self.center_screen();
-                let factor = if action == HudAction::ZoomIn {
-                    BUTTON_ZOOM_STEP
-                } else {
-                    1.0 / BUTTON_ZOOM_STEP
-                };
-                if let Some(camera) = self.camera.as_mut() {
-                    camera.zoom_at(anchor, factor);
-                    self.fit_mode = camera.is_at_fit();
-                }
-                self.request_redraw();
-            }
             HudAction::RotateClockwise => self.apply_view_transform(ViewAction::RotateClockwise),
             HudAction::RotateCounterClockwise => {
                 self.apply_view_transform(ViewAction::RotateCounterClockwise)
             }
-            HudAction::FlipHorizontal => self.apply_view_transform(ViewAction::FlipHorizontal),
-            HudAction::FlipVertical => self.apply_view_transform(ViewAction::FlipVertical),
             HudAction::TogglePlayback => self.toggle_playback(),
             HudAction::ToggleFullscreen => self.toggle_fullscreen(),
             HudAction::ToggleFilmstrip => self.toggle_filmstrip(),

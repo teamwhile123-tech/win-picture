@@ -26,6 +26,12 @@ pub struct RenderContext {
     /// pipeline compilation (~50 ms) lets a ready image present its first
     /// frame before any UI is drawn.
     pub egui_renderer: Option<egui_wgpu::Renderer>,
+    /// Set once an image-only first frame has been presented. Without this
+    /// latch the image-only branch (which only checks `egui_renderer`) would
+    /// intercept every subsequent frame too — the renderer is only created
+    /// inside `render_egui`, which the branch skips — and egui content
+    /// (HUD, edge pills, info panel) would never be drawn at all.
+    image_only_presented: bool,
     surface_format: wgpu::TextureFormat,
     pub image_pipeline: ImagePipeline,
     pub clear_color: wgpu::Color,
@@ -157,6 +163,7 @@ impl RenderContext {
             queue,
             config,
             egui_renderer: None,
+            image_only_presented: false,
             surface_format,
             image_pipeline,
             clear_color,
@@ -266,11 +273,17 @@ impl RenderContext {
     }
 
     /// True when the egui renderer does not exist yet but an image is ready
-    /// to present: the app should draw one image-only frame first (skipping
-    /// the egui pass entirely, so no egui texture deltas are produced or
-    /// dropped) and request another redraw right after.
+    /// to present and no image-only frame has been presented yet: the app
+    /// should draw exactly one image-only frame first (skipping the egui
+    /// pass entirely, so no egui texture deltas are produced or dropped)
+    /// and request another redraw right after; the next frame then takes
+    /// the normal egui path and creates the renderer there.
     pub fn wants_image_only_first_frame(&self) -> bool {
-        self.egui_renderer.is_none() && self.current_image.is_some()
+        should_present_image_only(
+            self.egui_renderer.is_some(),
+            self.current_image.is_some(),
+            self.image_only_presented,
+        )
     }
 
     /// Presents the current image without any egui content (used for the
@@ -280,6 +293,9 @@ impl RenderContext {
             wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => (frame, true),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                // Latch so a flaky swapchain returning Outdated/Lost before
+                // egui initializes cannot trap us in an image-only loop.
+                self.image_only_presented = true;
                 return FrameOutcome::Reconfigure;
             }
             wgpu::CurrentSurfaceTexture::Timeout
@@ -329,6 +345,10 @@ impl RenderContext {
         }
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(output_frame);
+        // Latch on every presented frame (including Suboptimal) so the next
+        // frame goes through `render_egui` (which lazily creates the renderer);
+        // see the field docs.
+        self.image_only_presented = true;
         if suboptimal {
             FrameOutcome::Reconfigure
         } else {
@@ -475,5 +495,28 @@ impl RenderContext {
             }
         }
         textures_delta.clear();
+    }
+}
+
+/// Pure gate for the deferred-egui fast path: present at most one image-only
+/// frame before `render_egui` lazily creates the egui renderer.
+fn should_present_image_only(
+    egui_ready: bool,
+    has_image: bool,
+    image_only_presented: bool,
+) -> bool {
+    !egui_ready && has_image && !image_only_presented
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_present_image_only;
+
+    #[test]
+    fn image_only_gate_runs_once_before_egui_ready() {
+        assert!(should_present_image_only(false, true, false));
+        assert!(!should_present_image_only(false, true, true));
+        assert!(!should_present_image_only(true, true, false));
+        assert!(!should_present_image_only(false, false, false));
     }
 }

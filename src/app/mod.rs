@@ -38,7 +38,7 @@ use crate::session::{self, DirectoryReconcile, Playback};
 use crate::thumbs::{ThumbEvent, ThumbnailService};
 use crate::trace;
 use crate::ui::filmstrip::{Filmstrip, FilmstripOutput, ThumbLookup};
-use crate::ui::hud::{Hud, HudAction, HudInfo, HudOutput};
+use crate::ui::hud::{self, HudAction, HudHover, HudInfo, HudOutput};
 use crate::ui::info::InfoPanel;
 use crate::ui::toast::{ToastKind, ToastQueue};
 
@@ -172,8 +172,6 @@ struct HudData {
     animated: bool,
     rotation: u8,
     flipped: bool,
-    can_previous: bool,
-    can_next: bool,
     fullscreen: bool,
     filmstrip: bool,
 }
@@ -192,8 +190,6 @@ impl HudData {
             animated: self.animated,
             rotation: self.rotation,
             flipped: self.flipped,
-            can_previous: self.can_previous,
-            can_next: self.can_next,
             fullscreen: self.fullscreen,
             filmstrip: self.filmstrip,
         }
@@ -282,9 +278,7 @@ pub struct WinPicApp {
     last_frame_time: Instant,
     was_animating: bool,
 
-    /// Floating HUD state (fade in/out, hover keep-alive).
-    hud: Hud,
-    /// Last cursor position seen by the HUD activity tracker (physical pixels).
+    /// Last cursor position seen by the hover trackers (physical pixels).
     hud_cursor: Option<(f64, f64)>,
     /// Logical rectangles of the HUD areas drawn in the last frame (top, bottom).
     /// Used to gate pointer input so clicks/wheel over the HUD never reach the canvas.
@@ -431,7 +425,6 @@ impl WinPicApp {
             last_click: None,
             last_frame_time: Instant::now(),
             was_animating: false,
-            hud: Hud::new(),
             hud_cursor: None,
             hud_rects: [None, None],
             fullscreen: false,
@@ -590,23 +583,7 @@ impl WinPicApp {
 
     fn handle_cursor_moved(&mut self, position: PhysicalPosition<f64>) {
         let current = Point::new(position.x, position.y);
-        // Edge-navigation pills appear/disappear purely on hover; when the
-        // pointer crosses a zone boundary while the loop is otherwise
-        // parked in `Wait`, request the frame that paints (or clears) them.
-        let scale = self
-            .window
-            .as_ref()
-            .map_or(1.0, |window| window.scale_factor());
-        let to_logical =
-            |point: &Point| egui::pos2((point.x / scale) as f32, (point.y / scale) as f32);
-        let was_hovered = self
-            .cursor
-            .as_ref()
-            .is_some_and(|point| self.edge_nav_hovered_at(to_logical(point)));
         self.cursor = Some(current);
-        if was_hovered != self.edge_nav_hovered_at(to_logical(&current)) {
-            self.request_redraw();
-        }
 
         let Some(camera) = self.camera.as_mut() else {
             return;
@@ -720,7 +697,6 @@ impl WinPicApp {
         if self.camera.is_none() {
             return;
         }
-        self.hud.notify_activity(Instant::now());
         if self.config.wheel == WheelMode::Navigate {
             // Navigate mode: one wheel notch moves one image; horizontal
             // scrolling or pixel deltas are converted to a direction.
@@ -805,9 +781,6 @@ impl WinPicApp {
         if modified {
             return;
         }
-        // Any bare shortcut counts as user activity: wake the HUD so the
-        // new state (index, zoom, transform) is visible, then let it fade.
-        self.hud.notify_activity(Instant::now());
         if !key_event.repeat {
             match &key_event.logical_key {
                 Key::Named(NamedKey::F11) => {
@@ -1142,10 +1115,12 @@ impl WinPicApp {
             self.hud_rects = [None, None];
         }
         let hud_now = Instant::now();
-        let hud_hidden = self.window_hidden() || !has_image;
-        self.hud.tick(hud_now, hud_hidden);
         self.toast.tick(hud_now);
-        let mut hud = std::mem::take(&mut self.hud);
+        let hud_hover = if has_image {
+            self.current_hud_hover()
+        } else {
+            HudHover::default()
+        };
         let mut toast = std::mem::take(&mut self.toast);
         let hud_info = self.hud_info();
         // The panel state is still on `self` here; `info_panel` is taken below.
@@ -1210,7 +1185,7 @@ impl WinPicApp {
                 self.draw_placeholder_ui(ui.ctx());
             } else {
                 if let Some(info) = hud_info.as_ref() {
-                    hud_output = hud.show(ui.ctx(), &info.info(), &strings, dark_mode, hud_now);
+                    hud_output = hud::show(ui.ctx(), &info.info(), &strings, dark_mode, hud_hover);
                 }
                 // Hover-revealed edge pills for previous/next (hidden while
                 // the pointer is elsewhere); clicks are gated geometrically
@@ -1251,7 +1226,6 @@ impl WinPicApp {
             }
         });
         self.filmstrip = filmstrip;
-        self.hud = hud;
         self.toast = toast;
         self.info_panel = info_panel;
         self.hud_rects = hud_output.rects;
@@ -1277,6 +1251,10 @@ impl WinPicApp {
         if let Some(action) = hud_output.action {
             self.apply_hud_action(action);
         }
+        let egui_repaint_immediate = full_output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .is_some_and(|output| output.repaint_delay.is_zero());
         let ui_done = Instant::now();
 
         if self.startup_elapsed_ms.is_none() {
@@ -1336,6 +1314,14 @@ impl WinPicApp {
             .as_ref()
             .is_some_and(|ctx| ctx.has_pending_upload())
         {
+            window.request_redraw();
+        }
+        // Honor egui's immediate repaint requests (for example the follow-up
+        // frame after an `Area`'s invisible first-frame sizing pass or newly
+        // visible overlay). `render_egui` discards `viewport_output`, so
+        // without this a hover-revealed HUD capsule stays invisible until an
+        // unrelated event arrives.
+        if egui_repaint_immediate {
             window.request_redraw();
         }
     }
@@ -1561,10 +1547,11 @@ impl ApplicationHandler<AppEvent> for WinPicApp {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                // Any real pointer movement wakes the HUD (it fades out again
-                // after 1.5 s of stillness). Movement over the HUD is still
-                // forwarded to the canvas only when egui did not consume it.
-                self.note_pointer_activity(*position);
+                // Top/bottom HUD capsules and side edge-nav pills appear and
+                // disappear strictly on hover-zone boundary crossings. Check
+                // before `!consumed` so moving off a visible capsule always
+                // triggers the redraw that hides it.
+                self.update_hover_state(*position);
                 if !consumed {
                     self.handle_cursor_moved(*position);
                 }
@@ -1623,9 +1610,9 @@ impl ApplicationHandler<AppEvent> for WinPicApp {
                 self.drag_last = None;
             }
             WindowEvent::CursorLeft { .. } => {
-                // Keep the HUD alive only while the pointer is inside the window.
+                // Clear any hover-revealed HUD capsules and edge-navigation pills.
                 self.hud_cursor = None;
-                // Also clear any hover-revealed edge-navigation pill.
+                self.cursor = None;
                 self.request_redraw();
             }
             _ => {}
@@ -1675,15 +1662,12 @@ impl ApplicationHandler<AppEvent> for WinPicApp {
                     && self.current_asset.as_ref().is_some_and(|a| a.is_animated())
             })
         };
-        // The HUD wakes the loop while it fades in/out and once when its idle
-        // timeout elapses; after it is fully hidden it returns `None` and the
-        // loop falls back to a pure `Wait` (zero wake-ups, ~0% CPU).
-        let hud_hidden = hidden || self.camera.is_none();
-        let hud_deadline = self.hud.next_deadline(now, hud_hidden);
+        // The HUD is purely hover-driven (zero timers), so only playback,
+        // toasts and coalesced navigation ever wake the event loop; idle
+        // viewing always parks in a pure `Wait` (~0% CPU).
         let toast_deadline = self.toast.next_deadline(now);
-        let hud_due_now = hud_deadline.is_some_and(|deadline| deadline <= now)
-            || toast_deadline.is_some_and(|deadline| deadline <= now);
-        if hud_due_now {
+        let toast_due_now = toast_deadline.is_some_and(|deadline| deadline <= now);
+        if toast_due_now {
             self.request_redraw();
         }
         // A coalesced rapid-navigation burst that has stopped: dispatch the
@@ -1698,7 +1682,7 @@ impl ApplicationHandler<AppEvent> for WinPicApp {
         // `WaitUntil(past)` would wake immediately and spin until the redraw is
         // serviced (or longer if the window is being throttled). The pending
         // redraw request drives the next frame instead.
-        if due_now || hud_due_now || nav_due_now {
+        if due_now || toast_due_now || nav_due_now {
             event_loop.set_control_flow(ControlFlow::Wait);
             if self.pending_asset.is_some() && self.window.is_some() {
                 self.request_redraw();
@@ -1707,7 +1691,6 @@ impl ApplicationHandler<AppEvent> for WinPicApp {
         }
         let deadline = [
             playback_deadline,
-            hud_deadline,
             toast_deadline,
             self.deferred_nav_deadline,
         ]

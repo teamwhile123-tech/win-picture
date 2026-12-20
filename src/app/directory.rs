@@ -797,8 +797,6 @@ impl WinPicApp {
                 // The information panel's EXIF/histogram follow the displayed file.
                 self.info_requested = None;
                 self.auto_skip_remaining = 0;
-                // Show the HUD briefly for a newly displayed image.
-                self.hud.notify_activity(Instant::now());
 
                 // Now that the true decoded size is known, re-assert the
                 // size-aware prefetch window under the same generation:

@@ -441,7 +441,7 @@ impl WinPicApp {
             self.strings.menu_info,
             MenuAction::Info,
             has_image,
-            false,
+            self.info_panel.is_visible(),
             false,
         );
         add(
