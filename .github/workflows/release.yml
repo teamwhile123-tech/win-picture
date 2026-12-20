@@ -1,0 +1,110 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (optional; defaults to v<version> from Cargo.toml)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-x64:
+    name: Build and publish Windows x64 release
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: tag
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = ""
+          if ($env:INPUT_TAG) { $tag = $env:INPUT_TAG.Trim() }
+          if (-not $tag) {
+            if ($env:REF_TYPE -eq "tag") {
+              $tag = $env:REF_NAME
+            } else {
+              $match = Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+              if (-not $match) { throw "Could not read package version from Cargo.toml" }
+              $tag = "v" + $match.Matches[0].Groups[1].Value
+            }
+          }
+          if ($tag -notmatch '^v\d') {
+            throw "Release tag '$tag' must start with 'v' followed by a version number"
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          Write-Host "Resolved release tag: $tag"
+
+      - name: Use upstream crates.io instead of the local rsproxy mirror
+        shell: pwsh
+        run: |
+          if (Test-Path .cargo/config.toml) {
+            Remove-Item .cargo/config.toml
+            Write-Host "Removed .cargo/config.toml; cargo will use crates.io."
+          }
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package release assets
+        shell: pwsh
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:TAG
+          $zip = "win_picture-$tag-windows-x64.zip"
+          if (Test-Path $zip) { Remove-Item $zip }
+          python -c "import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED); z.write('target/release/win_picture.exe', 'win_picture.exe'); z.write('README.md', 'README.md'); z.close()" $zip
+          if ($LASTEXITCODE -ne 0) { throw "Failed to create $zip" }
+          $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          $exeHash = (Get-FileHash "target/release/win_picture.exe" -Algorithm SHA256).Hash.ToLower()
+          "SHA256 ($zip) = $zipHash" | Out-File -Encoding ascii "$zip.sha256"
+          Add-Content -Encoding ascii "$zip.sha256" "SHA256 (win_picture.exe) = $exeHash"
+          Get-Item $zip, "$zip.sha256", "target/release/win_picture.exe" | Format-Table Name, Length
+
+      - name: Create or update GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: WinPic ${{ steps.tag.outputs.tag }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            win_picture-${{ steps.tag.outputs.tag }}-windows-x64.zip
+            win_picture-${{ steps.tag.outputs.tag }}-windows-x64.zip.sha256
+            target/release/win_picture.exe
