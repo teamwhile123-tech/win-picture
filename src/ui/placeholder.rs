@@ -100,10 +100,13 @@ fn content(ui: &mut egui::Ui, state: &PlaceholderState<'_>) {
         ui.add(egui::Label::new(RichText::new(error).size(13.0).color(sub_color)).wrap());
         if let Some(path) = state.current_file {
             ui.add_space(10.0);
-            ui.label(
-                RichText::new(format!("{}{}", strings.current_file_label, path.display()))
-                    .size(12.0)
-                    .color(sub_color),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{}{}", strings.current_file_label, path.display()))
+                        .size(12.0)
+                        .color(sub_color),
+                )
+                .wrap(),
             );
         }
         ui.add_space(18.0);
@@ -124,10 +127,13 @@ fn content(ui: &mut egui::Ui, state: &PlaceholderState<'_>) {
         );
         ui.add_space(10.0);
         if let Some(path) = state.current_file {
-            ui.label(
-                RichText::new(format!("{}{}", strings.current_file_label, path.display()))
-                    .size(13.0)
-                    .color(Color32::from_rgb(96, 165, 250)),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{}{}", strings.current_file_label, path.display()))
+                        .size(13.0)
+                        .color(Color32::from_rgb(96, 165, 250)),
+                )
+                .wrap(),
             );
         }
     } else if state.empty_directory {
@@ -167,10 +173,13 @@ fn content(ui: &mut egui::Ui, state: &PlaceholderState<'_>) {
         );
         if let Some(path) = state.current_file {
             ui.add_space(18.0);
-            ui.label(
-                RichText::new(format!("{}{}", strings.current_file_label, path.display()))
-                    .size(13.0)
-                    .color(Color32::from_rgb(96, 165, 250)),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{}{}", strings.current_file_label, path.display()))
+                        .size(13.0)
+                        .color(Color32::from_rgb(96, 165, 250)),
+                )
+                .wrap(),
             );
         }
         ui.add_space(14.0);

@@ -20,10 +20,11 @@
 //!   prefetch window (see `session::prefetch_extent`) additionally shrinks
 //!   the neighbourhood around very large images. An image larger than the
 //!   cache is still decoded and displayed, it is just not retained.
-//! * **Decode workers**: charged `3 * budget` of available memory each (a
-//!   maximum-size decode transiently needs up to twice its budget for the
-//!   native and RGBA8 buffers), never below one worker and never above the
-//!   core-count default (2..=4). See [`decode_workers_for`].
+//! * **Decode workers**: the cache reservation is deducted from the
+//!   available memory first, then each worker is charged its transient
+//!   peak (`2 * budget` for the native plus final buffers); never below one
+//!   worker and never above the core-count default (2..=4). See
+//!   [`decode_workers_for`].
 //!
 //! On platforms where the physical memory cannot be queried the conservative
 //! 512 MiB floor (and a 1 GiB cache) is used.
@@ -133,12 +134,13 @@ pub fn cache_capacity_for(memory: Option<PhysicalMemory>) -> u64 {
 
 /// Pure policy: how many decode workers may run concurrently.
 ///
-/// A maximum-size decode transiently needs up to twice its per-image budget
-/// (native RGB/RGBA16 buffer plus final RGBA8 buffer) and the cache may hold
-/// twice the budget, so each worker is charged `3 * budget` of the available
-/// memory. The result is clamped to `1..=default_workers`; when the memory
-/// is unknown or not reported, `default_workers` (itself at least 2) is
-/// returned unchanged.
+/// The cache reservation ([`cache_capacity_for`], capped at 1.5 GiB) is
+/// deducted from the available memory first; each worker is then charged
+/// its transient peak of `2 * budget` (native RGB/RGBA16 buffer plus final
+/// buffer), so `cache + workers * 2 * budget <= available` holds whenever
+/// at least one worker is affordable. The result is clamped to
+/// `1..=default_workers`; when the memory is unknown or not reported,
+/// `default_workers` (itself at least 2) is returned unchanged.
 pub fn decode_workers_for(memory: Option<PhysicalMemory>, default_workers: usize) -> usize {
     let default_workers = default_workers.max(1);
     let Some(memory) = memory else {
@@ -148,8 +150,10 @@ pub fn decode_workers_for(memory: Option<PhysicalMemory>, default_workers: usize
         return default_workers;
     }
     let budget = decode_budget_for(Some(memory)).max(1);
-    let per_worker = budget.saturating_mul(3);
-    let affordable = usize::try_from(memory.available_bytes / per_worker).unwrap_or(usize::MAX);
+    let cache_reservation = cache_capacity_for(Some(memory));
+    let decode_pool = memory.available_bytes.saturating_sub(cache_reservation);
+    let per_worker = budget.saturating_mul(2).max(1);
+    let affordable = usize::try_from(decode_pool / per_worker).unwrap_or(usize::MAX);
     affordable.clamp(1, default_workers)
 }
 
@@ -314,14 +318,19 @@ mod tests {
 
     #[test]
     fn workers_are_limited_by_available_memory_and_default() {
-        // 64 GiB / 36 GiB free with a 2 GiB budget: 36 / 6 = 6 -> 4 workers.
+        // Cache reservation (1.5 GiB cap) is deducted first, then each
+        // worker is charged 2 * budget of transient peak memory.
+        // 64 GiB / 36 GiB free, 2 GiB budget: (36 - 1.5) / 4 = 8 -> 4 workers.
         assert_eq!(decode_workers_for(Some(memory(64, 36)), 4), 4);
-        // 16 GiB / 8 GiB free with a 2 GiB budget: 8 / 6 = 1 worker.
+        // 16 GiB / 8 GiB free, 2 GiB budget: (8 - 1.5) / 4 = 1 worker.
         assert_eq!(decode_workers_for(Some(memory(16, 8)), 4), 1);
-        // 16 GiB / 4 GiB free with a 1 GiB budget: 4 / 3 = 1 worker.
+        // 16 GiB / 4 GiB free, 1 GiB budget: (4 - 1.5) / 2 = 1 worker.
         assert_eq!(decode_workers_for(Some(memory(16, 4)), 4), 1);
-        // 8 GiB / 6 GiB free with a 1 GiB budget: 6 / 3 = 2 workers.
+        // 8 GiB / 6 GiB free, 1 GiB budget: (6 - 1.5) / 2 = 2 workers.
         assert_eq!(decode_workers_for(Some(memory(8, 6)), 4), 2);
+        // 32 GiB / 10 GiB free, 2 GiB budget: (10 - 1.5) / 4 = 2 workers
+        // (1.5 cache + 2 x 4 transient = 9.5 GiB <= 10 GiB).
+        assert_eq!(decode_workers_for(Some(memory(32, 10)), 4), 2);
         // A two-core default caps the result even when memory allows more.
         assert_eq!(decode_workers_for(Some(memory(64, 36)), 2), 2);
         // Unknown or unreported memory keeps the core-count default.

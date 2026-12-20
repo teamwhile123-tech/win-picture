@@ -746,6 +746,10 @@ pub fn decode_thumbnail_file(
 /// not be at least `min_longest_side` (the source is already small), or when
 /// the JPEG cannot be reduced (lossless coding, unknown height, ...).
 fn decode_jpeg_thumbnail(bytes: &[u8], min_longest_side: u32) -> Result<DecodedImage, DecodeError> {
+    // zune's own size caps are left unlimited on purpose: the
+    // `validate_dimensions` checks below reject oversized images with
+    // WinPic's `MAX_IMAGE_DIMENSION` limit (and concrete dimensions)
+    // instead of an opaque zune-side failure.
     let options = DecoderOptions::default()
         .set_strict_mode(false)
         .set_max_width(usize::MAX)
@@ -779,6 +783,16 @@ fn decode_jpeg_thumbnail(bytes: &[u8], min_longest_side: u32) -> Result<DecodedI
     let Some(rgb_len) = decoder.scaled_output_buffer_size(scale) else {
         return decode_bytes(bytes);
     };
+    // Guard against a future zune-jpeg changing what the scaled buffer
+    // holds: it must be exactly out_w * out_h RGB8 pixels, otherwise fall
+    // back to the full decode instead of silently truncating/misreading.
+    let expected_rgb_len = (u64::from(out_w) * u64::from(out_h) * 3) as usize;
+    if rgb_len != expected_rgb_len {
+        crate::trace::log(format!(
+            "thumbnail: zune scaled buffer is {rgb_len} bytes, expected {expected_rgb_len} for {out_w}x{out_h} RGB; falling back to full decode"
+        ));
+        return decode_bytes(bytes);
+    }
     let decode_budget = crate::memory::decode_alloc_budget();
     if rgb_len as u64 > decode_budget {
         return Err(DecodeError::Alloc {
@@ -794,12 +808,26 @@ fn decode_jpeg_thumbnail(bytes: &[u8], min_longest_side: u32) -> Result<DecodedI
         .unwrap_or(Orientation::NoTransforms);
     let icc_profile = decoder.icc_profile().filter(|profile| !profile.is_empty());
     let mut rgb = vec![0u8; rgb_len];
-    decoder
-        .decode_scaled_into(scale, &mut rgb)
-        .map_err(|err| map_zune_error(err, Some(width), Some(height)))?;
+    if let Err(err) = decoder.decode_scaled_into(scale, &mut rgb) {
+        // Oversized dimensions keep the precise error; every other failure
+        // (e.g. a JPEG flavour reduced-IDCT cannot handle) falls back to
+        // the full decode, which reports any real corruption itself. The
+        // fallback is thumbnail-only, so its cost is acceptable.
+        if matches!(err, zune_jpeg::errors::DecodeErrors::LargeDimensions(_)) {
+            return Err(map_zune_error(err, Some(width), Some(height)));
+        }
+        crate::trace::log(format!(
+            "thumbnail: reduced-IDCT decode failed ({err}); falling back to full decode"
+        ));
+        return decode_bytes(bytes);
+    }
+    debug_assert_eq!(rgb.len(), expected_rgb_len);
     if orientation != Orientation::NoTransforms {
-        let buffer = image::ImageBuffer::from_raw(out_w, out_h, rgb)
-            .expect("zune scaled RGB buffer matches the scaled dimensions");
+        // Length was verified against out_w*out_h*3 above, so this cannot
+        // fail; fall back instead of panicking if that ever changes.
+        let Some(buffer) = image::ImageBuffer::from_raw(out_w, out_h, rgb) else {
+            return decode_bytes(bytes);
+        };
         let mut oriented = DynamicImage::ImageRgb8(buffer);
         oriented.apply_orientation(orientation);
         let buffer = oriented.into_rgb8();
