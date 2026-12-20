@@ -12,8 +12,9 @@
 // oversized image. `tile_origin`/`tile_size` are in source pixels; fragments
 // outside the tile are discarded, so tiles of one image can be drawn with the
 // same fullscreen pipeline and only the tiles intersecting the viewport need
-// to be drawn. `texel_scale` is texture texels per source pixel (1 for the
-// single texture and for full-resolution tiles, < 1 for the base level).
+// to be drawn. `texel_scale` is texture texels per source pixel per axis
+// ((1, 1) for the single texture and full-resolution tiles, `preview_texels /
+// source_size` components < 1 for the staged preview).
 //
 // A procedural checkerboard is composited behind transparent pixels. Cell size
 // is expressed in physical screen pixels, so it never scales with the camera.
@@ -39,8 +40,7 @@ struct ImageUniforms {
     // Size of the bound texture in texels.
     tile_texels: vec2<f32>,
     // Texture texels per source pixel (1.0 for full-resolution tiles).
-    texel_scale: f32,
-    _pad0: f32,
+    texel_scale: vec2<f32>,
     apron: vec2<f32>,
 };
 
@@ -136,8 +136,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         sampled = textureSampleLevel(image_texture, nearest_sampler, local_uv, 0.0);
     } else {
         // Normal view: hardware trilinear filtering across the mip chain.
-        // `zoom * texel_scale` is screen pixels per texture texel.
-        let lod = max(0.0, -log2(max(uniforms.zoom * uniforms.texel_scale, 0.000001)));
+        // `zoom * texel_scale` is screen pixels per texture texel; with a
+        // per-axis scale (staged preview) the smaller component gives the
+        // larger (safer, anti-aliased) lod.
+        let scale = min(uniforms.texel_scale.x, uniforms.texel_scale.y);
+        let lod = max(0.0, -log2(max(uniforms.zoom * scale, 0.000001)));
         sampled = textureSampleLevel(image_texture, linear_sampler, local_uv, lod);
     }
 

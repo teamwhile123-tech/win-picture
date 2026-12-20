@@ -172,8 +172,11 @@ pub struct DecodedImage {
 impl DecodedImage {
     /// Builds an image from straight-alpha RGBA8 and derives
     /// [`DecodedImage::opaque`] from the alpha bytes. Fully opaque buffers
-    /// are compacted in place to RGB8 storage (no extra allocation), so the
-    /// CPU cache retains 3 bytes per pixel for opaque images.
+    /// are compacted in place to RGB8 storage (no extra full-size
+    /// allocation), so the CPU cache retains 3 bytes per pixel for opaque
+    /// images; results of at least 32 MiB are also shrunk to fit so the
+    /// retained allocation matches the accounted length (smaller buffers
+    /// may keep spare capacity for allocator reuse).
     pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
         let mut rgba = rgba;
         let opaque = rgba_is_opaque(&rgba);
@@ -275,6 +278,15 @@ impl DecodedImage {
 /// index never overtakes the read index) and returns the truncated buffer.
 /// Any trailing partial pixel (length not a multiple of 4, which decoders
 /// never produce) is kept verbatim after the compacted pixels.
+///
+/// `truncate` does not release the spare quarter of the allocation, so for
+/// large results (>= 32 MiB) the buffer is shrunk to fit: without this the
+/// retained heap would stay at 4 bytes/px while the cache accounts len()
+/// (3 bytes/px). Small buffers keep their capacity — the absolute waste is
+/// tiny and the allocator reuses it. (Converting via a fresh `into_rgb8()`
+/// buffer instead would transiently hold both full buffers, which the
+/// in-place compaction avoids; the shrink may still reallocate, but only
+/// for the already-compacted result.)
 fn compact_rgba_to_rgb(rgba: &mut Vec<u8>) -> Vec<u8> {
     let pixel_count = rgba.len() / 4;
     let tail_start = pixel_count * 4;
@@ -290,6 +302,9 @@ fn compact_rgba_to_rgb(rgba: &mut Vec<u8>) -> Vec<u8> {
     }
     rgba.truncate(write);
     rgba.extend_from_slice(&tail);
+    if rgba.len() >= 32 * 1024 * 1024 && rgba.capacity() > rgba.len() {
+        rgba.shrink_to_fit();
+    }
     std::mem::take(rgba)
 }
 

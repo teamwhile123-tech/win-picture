@@ -184,6 +184,23 @@ fn oriented_layout(orientation: u8) -> (u32, u32, [[[u8; 4]; 2]; 2]) {
 // --------------------------------------------------------------------------- //
 
 #[test]
+fn compact_rgba_to_rgb_shrinks_large_buffers_to_fit() {
+    // >32 MiB result: capacity must collapse to the RGB8 length, not stay
+    // at the RGBA8 allocation size (truncate alone would not release it).
+    let pixels = 12 * 1024 * 1024; // 48 MiB RGBA -> 36 MiB RGB
+    let mut rgba = vec![255u8; pixels * 4];
+    let rgb = compact_rgba_to_rgb(&mut rgba);
+    assert_eq!(rgb.len(), pixels * 3);
+    assert_eq!(rgb.capacity(), rgb.len(), "large buffer must shrink to fit");
+    assert!(rgb.iter().all(|byte| *byte == 255));
+
+    // Small buffers: content still compacts correctly (capacity may be kept).
+    let mut small = vec![1, 2, 3, 255, 4, 5, 6, 255];
+    let rgb = compact_rgba_to_rgb(&mut small);
+    assert_eq!(rgb, vec![1, 2, 3, 4, 5, 6]);
+}
+
+#[test]
 fn png_rgb_decodes_to_exact_rgba() {
     let image = decode_bytes(&fixture("rgb.png")).expect("rgb.png should decode");
     assert_tight(&image);

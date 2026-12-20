@@ -98,9 +98,10 @@ struct ImageUniforms {
     tile_size: [f32; 2],
     /// Size of the bound texture in texels.
     tile_texels: [f32; 2],
-    /// Texture texels per source pixel (1.0 for full-resolution tiles).
-    texel_scale: f32,
-    _pad0: f32,
+    /// Texture texels per source pixel, per axis (`[1.0, 1.0]` for
+    /// full-resolution tiles; `preview_texels / source_size` for the staged
+    /// preview, whose axes can round differently under `div_ceil`).
+    texel_scale: [f32; 2],
     /// Apron (overlap border) width in source pixels on the left/top of the
     /// core tile, included in the texture before the core region:
     /// `tile_origin` is the texture origin (core origin minus apron), the
@@ -250,6 +251,17 @@ pub fn preview_factor(width: u32, height: u32) -> u32 {
         factor *= 2;
     }
     factor
+}
+
+/// Per-axis texels-per-source-pixel scale of a staged preview texture.
+/// The preview dimensions come from `div_ceil` per axis, so the axes round
+/// differently (e.g. 2049x3 at factor 2 is 1025x2); a single scalar scale
+/// would stretch or crop the axis that rounded the other way.
+fn preview_texel_scale(preview_texels: (u32, u32), source: (u32, u32)) -> [f32; 2] {
+    [
+        preview_texels.0 as f32 / source.0.max(1) as f32,
+        preview_texels.1 as f32 / source.1.max(1) as f32,
+    ]
 }
 
 /// Point-sampled preview pixels (block centers) as premultiplied RGBA8, at
@@ -721,11 +733,6 @@ impl ImagePipeline {
             });
         }
         let mut mip_jobs: Vec<(wgpu::Texture, u32)> = Vec::new();
-        if let Some(preview) = &mut image.preview {
-            let factor = preview_factor(width, height);
-            let (pixels, _, _) = decimate_preview(frame, factor);
-            Self::write_tile_data(preview, queue, &pixels, &mut mip_jobs);
-        }
         for tile in &mut image.tiles {
             let (x, y) = tile.origin;
             let (w, h) = tile.size;
@@ -733,6 +740,11 @@ impl ImagePipeline {
             Self::write_tile_data(tile, queue, &pixels, &mut mip_jobs);
         }
         self.generate_mipmaps_batch(device, queue, &mip_jobs);
+        // Every tile now holds the new frame at full resolution, so a
+        // staged-upload preview (if any) is obsolete: drop it instead of
+        // keeping it allocated and drawn underneath forever. (Previously
+        // the preview was even re-uploaded here before being kept.)
+        image.preview = None;
         Ok(())
     }
 
@@ -948,7 +960,7 @@ impl ImagePipeline {
         // culling predicate, so a skipped tile is never sampled with stale
         // values. Not-yet-uploaded staged tiles are skipped too (the
         // preview tile underneath is drawn instead).
-        let make_uniforms = |tile: &GpuTile, texel_scale: f32| ImageUniforms {
+        let make_uniforms = |tile: &GpuTile, texel_scale: [f32; 2]| ImageUniforms {
             center: [center.x as f32, center.y as f32],
             zoom: camera.zoom() as f32,
             checker_size: CHECKER_CELL_SIZE_PX,
@@ -963,11 +975,10 @@ impl ImagePipeline {
             tile_size: [tile.size.0 as f32, tile.size.1 as f32],
             tile_texels: [tile.texels.0 as f32, tile.texels.1 as f32],
             texel_scale,
-            _pad0: 0.0,
             apron: [tile.apron.0 as f32, tile.apron.1 as f32],
         };
         if let Some(preview) = &image.preview {
-            let scale = preview.texels.0 as f32 / source_w.max(1) as f32;
+            let scale = preview_texel_scale(preview.texels, (source_w, source_h));
             let uniforms = make_uniforms(preview, scale);
             queue.write_buffer(&preview.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         }
@@ -979,7 +990,7 @@ impl ImagePipeline {
             if tiled && !tile_intersects_viewport(tile, camera, viewport) {
                 continue;
             }
-            let uniforms = make_uniforms(tile, 1.0);
+            let uniforms = make_uniforms(tile, [1.0, 1.0]);
             queue.write_buffer(&tile.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         }
     }
@@ -1307,6 +1318,21 @@ mod tests {
             pixels,
             vec![1, 1, 0, 255, 3, 1, 0, 255, 1, 3, 0, 255, 3, 3, 0, 255,]
         );
+    }
+
+    #[test]
+    fn preview_texel_scale_is_per_axis_for_uneven_rounding() {
+        // 2049x3 at factor 2 -> preview 1025x2. With the old scalar scale
+        // (1025/2049) the bottom of the image mapped to uv.y ~= 0.75.
+        let factor = preview_factor(2049, 3);
+        assert_eq!(factor, 2);
+        let preview = (2049u32.div_ceil(factor), 3u32.div_ceil(factor));
+        assert_eq!(preview, (1025, 2));
+        let [sx, sy] = preview_texel_scale(preview, (2049, 3));
+        // The far source corner must map to the far preview corner on both axes.
+        assert!(((2049.0 * sx) - 1025.0).abs() < 1e-3, "x scale {sx}");
+        assert!(((3.0 * sy) - 2.0).abs() < 1e-3, "y scale {sy}");
+        assert!((sy - (2.0 / 3.0)).abs() < 1e-6);
     }
 
     #[test]
